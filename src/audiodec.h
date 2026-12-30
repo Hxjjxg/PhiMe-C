@@ -20,5 +20,7 @@ enum AudioError {
 // Channels above two are averaged into even/odd stereo lanes, then clipped.
 bool audioDecode(const uint8_t* data, uint32_t size, PcmAudio* out,
                  AudioError* err, char* detail, int detailCap);
+bool audioDecodeLongOgg(const uint8_t* data, uint32_t size, uint32_t maxSeconds, PcmAudio* out,
+                        AudioError* err, char* detail, int detailCap);
 void audioFree(PcmAudio* a);
 const char* audioErrorName(AudioError e);

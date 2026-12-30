@@ -15,7 +15,7 @@ $fontsDir = (Join-Path $root "assets\fonts").Replace('\', '/')
 . (Join-Path $root "serif_font.ps1")
 $sketchBundle = (Join-Path $root "assets\sketch\phisketch_ios.bundle").Replace('\', '/')
 if (-not (Test-Path -LiteralPath $sketchBundle)) { throw "sketch bundle missing: $sketchBundle" }
-$assetsHeader = (pmAssetsHeader $fontsDir $Serif) + "#define PM_SKETCH_BUNDLE `"$sketchBundle`"`n"
+$assetsHeader = (pmAssetsHeader $fontsDir $Serif) + "#define PM_SKETCH_BUNDLE `"$sketchBundle`"`n" + (pmGameFontDefine $root $fontsDir $Serif "ios") + (pmEggDefine $root) + (pmAprilFoolDefine $root) + (pmReleaseDefine)
 [IO.File]::WriteAllText((Join-Path $out "pm_assets.h"), $assetsHeader)
 $dylib = Join-Path $out "PhiMeMod.dylib"
 

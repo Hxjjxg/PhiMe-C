@@ -1,4 +1,6 @@
 #include "il2cpp.h"
+#include "core_sync.h"
+#include "delegate_cache.h"
 
 namespace il2cpp {
 
@@ -31,10 +33,26 @@ bool resolveApi() {
     return ok;
 }
 
+// FACT (4.0.1.2 libil2cpp asm): il2cpp_domain_get creates the domain on its first call, allocating objects of
+// il2cpp_defaults classes that Runtime::Init fills only AFTER il2cpp_get_corlib turns non-null. Called in that
+// window it crashed (null class; Android emulator, slow ARM translation: init thread #03 -> domain_get). String is
+// class-initialised after those defaults, just before the runtime creates the domain itself, so wait for it and
+// then a little longer. il2cpp_domain_get_assemblies ignores its domain argument (static assembly list).
 bool ready() {
     if (!il2cpp_get_corlib || !il2cpp_get_corlib()) return false;
+    typedef bool (*IsInitedFn)(Il2CppClass*);
+    static IsInitedFn isInited = (IsInitedFn)optionalApi("il2cpp_class_is_inited");
+    static int settle = 0;
+    if (isInited) {
+        Il2CppClass* s = il2cpp_class_from_name((Il2CppImage*)il2cpp_get_corlib(), "System", "String");
+        if (!s || !isInited(s)) return false;
+        if (settle < 3) {  // 3 polls (~300 ms) for the runtime to make its domain + attach its main thread
+            settle++;
+            return false;
+        }
+    }
     size_t n = 0;
-    void** asms = il2cpp_domain_get_assemblies(il2cpp_domain_get(), &n);
+    void** asms = il2cpp_domain_get_assemblies(nullptr, &n);
     for (size_t i = 0; i < n; i++) {
         const char* nm = il2cpp_image_get_name(il2cpp_assembly_get_image(asms[i]));
         if (nm && strcmp(nm, "Assembly-CSharp.dll") == 0) return true;
@@ -118,18 +136,27 @@ int fieldOffset(Il2CppClass* k, const char* name) {
     return (int)il2cpp_field_get_offset(f);
 }
 
-void* hookMethod(const MethodInfo* cm, void* repl) {
-    if (!cm) return nullptr;
+static bool g_vtableMismatchLogged = false;
+static bool g_hookMethodFailLogged = false;
+
+void* hookMethodRaw(const MethodInfo* cm, void* repl, void (*storeOrig)(void*, void*), void* origSlot) {
+    if (!cm || !repl) return nullptr;
     MethodInfo* m = (MethodInfo*)cm;
-    void* orig = m->methodPointer;
-    m->methodPointer = repl;
-    m->virtualMethodPointer = repl;
     uint32_t iflags = 0;
-    if (il2cpp_method_get_flags(m, &iflags) & 0x0040) {  // virtual: also patch the class vtable slot
-        void** p = (void**)m->klass;
-        for (int i = 0x100 / 8; i < 0x400 / 8; i += 1) {
-            if (p[i] == orig && p[i + 1] == (void*)m) p[i] = repl;
+    bool isVirtual = (il2cpp_method_get_flags(m, &iflags) & 0x0040) != 0;
+    int vtablePatched = 0;
+    void* orig = pmPublishMethodHook(&m->methodPointer, &m->virtualMethodPointer, m->klass, isVirtual, m, repl,
+                                     storeOrig, origSlot, &vtablePatched);
+    if (!orig) {
+        if (!g_hookMethodFailLogged) {
+            g_hookMethodFailLogged = true;
+            LOG("hook skipped: %s.%s (null or already hooked)", il2cpp_class_get_name(m->klass), m->name);
         }
+        return nullptr;
+    }
+    if (vtablePatched < 0 && !g_vtableMismatchLogged) {
+        g_vtableMismatchLogged = true;
+        LOG("vtable layout mismatch on %s.%s: skipped vtable patch", il2cpp_class_get_name(m->klass), m->name);
     }
     LOG("hooked %s.%s", il2cpp_class_get_name(m->klass), m->name);
     return orig;
@@ -198,6 +225,13 @@ Il2CppArray* newArray(Il2CppClass* elem, uintptr_t n) { return il2cpp_array_new(
 // ---- native-backed UnityAction ----
 struct CbSlot { NativeCallback cb; void* user; };
 
+static DelegateCache g_delegateCache;
+static DelegateCache g_delegate3Cache;
+static PmSpinLock g_delLock;
+
+static void delLock() { g_delLock.lock(); }
+static void delUnlock() { g_delLock.unlock(); }
+
 static void actionTrampoline(Il2CppObject* /*target*/, const MethodInfo* mi) {
     CbSlot* s = (CbSlot*)((char*)mi + PM_METHODINFO_SIZE);
     if (s->cb) s->cb(s->user);
@@ -214,18 +248,55 @@ Il2CppObject* makeDelegate(Il2CppClass* delegateClass, NativeCallback cb, void* 
     // any instance, non-virtual, parameterless void method works as a template
     if (!tmpl) tmpl = findMethod(findClass("UnityEngine", "MonoBehaviour"), "CancelInvoke", 0);
     const MethodInfo* ctor = delegateClass ? findMethod(delegateClass, ".ctor", 2) : nullptr;
-    if (!ctor || !tmpl) return nullptr;
+    if (!ctor || !tmpl || !cb) return nullptr;
     Il2CppClass* actionClass = delegateClass;
-    char* mem = (char*)calloc(1, PM_METHODINFO_SIZE + sizeof(CbSlot));  // intentionally never freed
-    memcpy(mem, tmpl, PM_METHODINFO_SIZE);
-    MethodInfo* fake = (MethodInfo*)mem;
-    fake->methodPointer = (void*)actionTrampoline;
-    fake->virtualMethodPointer = (void*)actionTrampoline;
-    CbSlot* slot = (CbSlot*)(mem + PM_METHODINFO_SIZE);
-    slot->cb = cb;
-    slot->user = user;
+
+    delLock();
+    MethodInfo* fake = (MethodInfo*)g_delegateCache.find((const void*)cb, user);
+    bool reused = fake != nullptr;
+    size_t cached = g_delegateCache.count;
+    if (!fake) {
+        char* mem = (char*)calloc(1, PM_METHODINFO_SIZE + sizeof(CbSlot));
+        if (!mem) {
+            delUnlock();
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG("il2cpp: makeDelegate out of memory");
+            }
+            return nullptr;
+        }
+        memcpy(mem, tmpl, PM_METHODINFO_SIZE);
+        fake = (MethodInfo*)mem;
+        fake->methodPointer = (void*)actionTrampoline;
+        fake->virtualMethodPointer = (void*)actionTrampoline;
+        CbSlot* slot = (CbSlot*)(mem + PM_METHODINFO_SIZE);
+        slot->cb = cb;
+        slot->user = user;
+        if (!g_delegateCache.insert((const void*)cb, user, fake)) {
+            free(mem);
+            delUnlock();
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG("il2cpp: makeDelegate cache out of memory");
+            }
+            return nullptr;
+        }
+        cached = g_delegateCache.count;
+    }
+    delUnlock();
+
+    if (reused) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG("il2cpp: reused cached delegate binding (%lu cached, 0 newly allocated)", (unsigned long)cached);
+        }
+    }
     Il2CppObject* del = il2cpp_object_new(actionClass);
     Il2CppObject* target = (Il2CppObject*)il2cpp_string_new("PhiMeMod");
+    if (!del || !target) return nullptr;
     callm<void>(ctor, del, target, (intptr_t)fake);
     return del;
 }
@@ -237,14 +308,41 @@ Il2CppObject* makeDelegate3(Il2CppClass* delegateClass, void* fn) {
     static const MethodInfo* tmpl = nullptr;
     if (!tmpl) tmpl = findMethod(findClass("UnityEngine", "Transform"), "Rotate", 3, IL2CPP_TYPE_R4);
     const MethodInfo* ctor = delegateClass ? findMethod(delegateClass, ".ctor", 2) : nullptr;
-    if (!ctor || !tmpl) return nullptr;
-    char* mem = (char*)calloc(1, PM_METHODINFO_SIZE + 16);  // intentionally never freed
-    memcpy(mem, tmpl, PM_METHODINFO_SIZE);
-    MethodInfo* fake = (MethodInfo*)mem;
-    fake->methodPointer = fn;
-    fake->virtualMethodPointer = fn;
+    if (!ctor || !tmpl || !fn) return nullptr;
+
+    delLock();
+    MethodInfo* fake = (MethodInfo*)g_delegate3Cache.find(fn, nullptr);
+    if (!fake) {
+        char* mem = (char*)calloc(1, PM_METHODINFO_SIZE + 16);
+        if (!mem) {
+            delUnlock();
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG("il2cpp: makeDelegate3 out of memory");
+            }
+            return nullptr;
+        }
+        memcpy(mem, tmpl, PM_METHODINFO_SIZE);
+        fake = (MethodInfo*)mem;
+        fake->methodPointer = fn;
+        fake->virtualMethodPointer = fn;
+        if (!g_delegate3Cache.insert(fn, nullptr, fake)) {
+            free(mem);
+            delUnlock();
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG("il2cpp: makeDelegate3 cache out of memory");
+            }
+            return nullptr;
+        }
+    }
+    delUnlock();
+
     Il2CppObject* del = il2cpp_object_new(delegateClass);
     Il2CppObject* target = (Il2CppObject*)il2cpp_string_new("PhiMeMod");
+    if (!del || !target) return nullptr;
     callm<void>(ctor, del, target, (intptr_t)fake);
     return del;
 }
@@ -280,40 +378,41 @@ static void** decodeIcallSlot(const void* fn) {
     return nullptr;
 }
 
-void* hookIcall(const MethodInfo* wrapper, const char* icallName, void* repl) {
-    if (!wrapper || !wrapper->methodPointer) return nullptr;
+void* hookIcallRaw(const MethodInfo* wrapper, const char* icallName, void* repl, void (*storeOrig)(void*, void*),
+                   void* origSlot) {
+    if (!wrapper || !wrapper->methodPointer || !repl) return nullptr;
     void** slot = decodeIcallSlot(wrapper->methodPointer);
     void* native = il2cpp_resolve_icall(icallName);
     if (!slot || !native) {
         LOG("icall hook failed: %s (slot=%p native=%p)", icallName, (void*)slot, native);
         return nullptr;
     }
-    void* cur = *slot;
-    if (cur && cur != native) {  // not the slot we expected: leave it alone
+    void* cur = nullptr;
+    void* orig = pmPublishIcallHook(slot, native, repl, storeOrig, origSlot, &cur);
+    if (!orig) {
         LOG("icall hook skipped: %s (slot holds %p, expected %p)", icallName, cur, native);
         return nullptr;
     }
-    *slot = repl;
     LOG("hooked icall %s", icallName);
-    return native;
+    return orig;
 }
 
 // Virtual / interface calls read the method pointer from the class's vtable (VirtualInvokeData {methodPtr,
 // method}), not from the MethodInfo, so hookMethod misses them. The vtable is in the runtime-allocated class (heap,
-// writable on iOS too): every entry of `m` in k's vtable gets `repl`. Returns the original pointer, or null.
-void* hookVirtual(Il2CppClass* k, const MethodInfo* m, void* repl) {
-    if (!k || !m || !m->methodPointer) return nullptr;
+// writable on iOS too): every entry of `m` in k's vtable (bounded by k->vtable_count) gets `repl`.
+void* hookVirtualRaw(Il2CppClass* k, const MethodInfo* m, void* repl, void (*storeOrig)(void*, void*), void* origSlot) {
+    if (!k || !m || !repl) return nullptr;
+    void* orig = __atomic_load_n(&((MethodInfo*)m)->methodPointer, __ATOMIC_ACQUIRE);
+    if (!orig) return nullptr;
     il2cpp_object_new(k);  // makes sure the class is initialised (vtable filled)
-    void* orig = (void*)m->methodPointer;
-    uintptr_t* p = (uintptr_t*)k;
     int patched = 0;
-    for (int i = 0; i < 0x2000 / 8 - 1; i++)
-        if (p[i] == (uintptr_t)orig && p[i + 1] == (uintptr_t)m) {
-            p[i] = (uintptr_t)repl;
-            patched++;
-        }
-    LOG("hooked virtual %s.%s (%d vtable entries)", il2cpp_class_get_name(k), m->name, patched);
-    return patched ? orig : nullptr;
+    void* res = pmPublishVirtualHook(k, m, orig, repl, storeOrig, origSlot, &patched);
+    if (patched < 0 && !g_vtableMismatchLogged) {
+        g_vtableMismatchLogged = true;
+        LOG("vtable layout mismatch on %s.%s: virtual hook refused", il2cpp_class_get_name(k), m->name);
+    }
+    LOG("hooked virtual %s.%s (%d vtable entries)", il2cpp_class_get_name(k), m->name, patched > 0 ? patched : 0);
+    return res;
 }
 
 void Handle::set(void* obj) {

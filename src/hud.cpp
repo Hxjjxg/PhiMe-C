@@ -647,6 +647,6 @@ bool hudInstall() {
                         S.scoreValue};
     for (int v : must)
         if (v < 0) return false;
-    orig_SC_Update = (VoidFn)hookMethod(findMethod(Score, "Update", 0), (void*)hk_SC_Update);
+    hookMethod(findMethod(Score, "Update", 0), (void*)hk_SC_Update, &orig_SC_Update);
     return orig_SC_Update != nullptr;
 }

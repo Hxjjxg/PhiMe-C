@@ -40,13 +40,17 @@ if (-not (Test-Path $ks)) {
 }
 
 # ---- repack (streaming, no recompression) ----
-Add-Type -ReferencedAssemblies System.IO.Compression -Path (Join-Path $here "ApkRepack.cs")
+Add-Type -ReferencedAssemblies System.IO.Compression -Path (Join-Path $here "ApkRepack.cs"), (Join-Path $here "ManifestGame.cs")
 $unsigned = "$Out.unsigned"
+# the game does not declare itself a game: isGame + appCategory="game", so the system can treat it as one
+$manifest = "$Out.manifest"
+[ManifestGame]::FromApk((Resolve-Path $Apk).Path, $manifest)
 Write-Host "repacking $Apk ..."
 $sw = [Diagnostics.Stopwatch]::StartNew()
 [ApkRepack]::Run($Apk, $unsigned,
-  @("lib/arm64-v8a/libmain.so=lib/arm64-v8a/libmain_orig.so"),
-  @("lib/arm64-v8a/libmain.so=$libDir\libmain.so", "lib/arm64-v8a/libPhiMeMod.so=$libDir\libPhiMeMod.so"))
+  @("lib/arm64-v8a/libmain.so=lib/arm64-v8a/libmain_orig.so", "AndroidManifest.xml="),
+  @("AndroidManifest.xml=$manifest", "lib/arm64-v8a/libmain.so=$libDir\libmain.so", "lib/arm64-v8a/libPhiMeMod.so=$libDir\libPhiMeMod.so"))
+Remove-Item $manifest
 Write-Host "repacked in $([int]$sw.Elapsed.TotalSeconds)s"
 
 & $zipalign -c 4 $unsigned | Out-Null

@@ -378,6 +378,9 @@ static void removeGameCountdown(Obj* pc) {
     const char* kn = il2cpp_class_get_name(il2cpp_object_get_class(anim));
     if (!kn || strcmp(kn, "GameObject") != 0) anim = gameObject(anim);  // a component of it
     destroy(anim);
+    // FACT (asm Pause.OnEnable 0x1d87b54): it clears this field only when Unity still sees the object alive, so a
+    // dead reference left here stayed for good (pausetools read it as "countdown running" and hid its pills)
+    fld<Obj*>(pause, g_pauseAnim) = nullptr;
 }
 
 static void overlayUpdate(float r) {
@@ -674,6 +677,6 @@ bool resumeInstall() {
 
     const MethodInfo* upd = findMethod(PC, "Update", 0);
     if (!upd) return false;
-    orig_PC_Update = (VoidFn)hookMethod(upd, (void*)hk_PC_Update);
+    hookMethod(upd, (void*)hk_PC_Update, &orig_PC_Update);
     return orig_PC_Update != nullptr;
 }

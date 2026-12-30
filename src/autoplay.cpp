@@ -45,6 +45,7 @@ void configLoad() {
         g_cfg.practiceFlow = f < 50 ? 50 : f > 2000 ? 2000 : f;
     }
     g_cfg.fastLoad = prefGetInt("PhiMeMod.fastLoad", 1) != 0;
+    g_cfg.fastResult = prefGetInt("PhiMeMod.fastResult", 1) != 0;
     g_cfg.critical = prefGetInt("PhiMeMod.critical", 0) != 0;
     g_cfg.course = prefGetInt("PhiMeMod.course", 0) != 0;
     g_cfg.lang = prefGetInt("PhiMeMod.lang", 0) == 1 ? 1 : 0;
@@ -53,6 +54,7 @@ void configLoad() {
     g_cfg.skin = prefGetInt("PhiMeMod.skin", 0) != 0;
     g_cfg.skinId = prefGetInt("PhiMeMod.skinId", 0);
     g_cfg.maskOn = prefGetInt("PhiMeMod.maskOn", 0) != 0;
+    g_cfg.maskPause = prefGetInt("PhiMeMod.maskPause", 0) != 0;
     g_cfg.sketchNoise = prefGetInt("PhiMeMod.sketchNoise", 0) != 0;
     {
         int m = prefGetInt("PhiMeMod.maskPct", 25);
@@ -74,48 +76,82 @@ void configLoad() {
         int v = prefGetInt(volKeys[i], 100);
         *vols[i] = v < 0 ? 0 : v > 200 ? 200 : v;
     }
+    g_cfg.devMode = prefGetInt("PhiMeMod.devMode", 0) != 0;
+    g_cfg.devFps = prefGetInt("PhiMeMod.devFps", 0) != 0;
+    g_cfg.devRec = prefGetInt("PhiMeMod.devRec", 0) != 0;
+    g_cfg.devBgFps = prefGetInt("PhiMeMod.devBgFps", 1) != 0;
+    {
+        int a = prefGetInt("PhiMeMod.devBgAlpha", 55);
+        g_cfg.devBgAlpha = (a == 30 || a == 55 || a == 80) ? a : 55;
+    }
+    g_cfg.devStutter = prefGetInt("PhiMeMod.devStutter", 1) != 0;
+    {
+        int s = prefGetInt("PhiMeMod.devStutterMs", 0);
+        g_cfg.devStutterMs = (s == 0 || s == 20 || s == 33 || s == 50 || s == 100) ? s : 0;
+    }
     if (g_cfg.skin) g_cfg.critical = false;  // skins have no Critical Perfect
+    if (!sandboxReady() && (g_cfg.autoplay || g_cfg.practice || g_cfg.course)) {
+        LOG("sandbox: disabled saved isolated mode(s) (autoplay=%d practice=%d course=%d): save protection unavailable (%s)",
+            g_cfg.autoplay, g_cfg.practice, g_cfg.course, sandboxMissingHooks());
+        g_cfg.autoplay = false;
+        g_cfg.practice = false;
+        g_cfg.course = false;
+    }
     setFontLanguage(g_cfg.lang == 1);
     g_cfg.loaded = true;
+    gameLangConfigured();  // gameLang / gameSerif (the game's language needs the device's, gamelang.cpp)
+    devmodeConfigured();   // registers its frame callback only when devMode is unlocked
 }
 
 void configSave() {
-    prefSetInt("PhiMeMod.autoplay", g_cfg.autoplay ? 1 : 0);
-    prefSetInt("PhiMeMod.practice", g_cfg.practice ? 1 : 0);
-    prefSetInt("PhiMeMod.practiceSpeed", g_cfg.practiceSpeed);
-    prefSetInt("PhiMeMod.practiceLoop", g_cfg.practiceLoop ? 1 : 0);
-    prefSetInt("PhiMeMod.practiceKeepPitch", g_cfg.practiceKeepPitch ? 1 : 0);
-    prefSetInt("PhiMeMod.resumePreview", g_cfg.resumePreview ? 1 : 0);
-    prefSetInt("PhiMeMod.resumePreviewTenths", g_cfg.resumePreviewTenths);
-    prefSetInt("PhiMeMod.accShow", g_cfg.accShow ? 1 : 0);
-    prefSetInt("PhiMeMod.accMode", g_cfg.accMode);
-    prefSetInt("PhiMeMod.accSwap", g_cfg.accSwap ? 1 : 0);
-    prefSetInt("PhiMeMod.judgeShow", g_cfg.judgeShow ? 1 : 0);
-    prefSetInt("PhiMeMod.hideScore", g_cfg.hideScore ? 1 : 0);
-    prefSetInt("PhiMeMod.offsetBar", g_cfg.offsetBar ? 1 : 0);
-    prefSetInt("PhiMeMod.offsetSize", g_cfg.offsetSize);
-    prefSetInt("PhiMeMod.offsetTrail", g_cfg.offsetTrail ? 1 : 0);
-    prefSetInt("PhiMeMod.earlyLate", g_cfg.earlyLate ? 1 : 0);
-    prefSetInt("PhiMeMod.earlyLatePerfect", g_cfg.earlyLatePerfect ? 1 : 0);
-    prefSetInt("PhiMeMod.practiceFlow", g_cfg.practiceFlow);
-    prefSetInt("PhiMeMod.fastLoad", g_cfg.fastLoad ? 1 : 0);
-    prefSetInt("PhiMeMod.critical", g_cfg.critical ? 1 : 0);
-    prefSetInt("PhiMeMod.course", g_cfg.course ? 1 : 0);
-    prefSetInt("PhiMeMod.lang", g_cfg.lang);
-    prefSetInt("PhiMeMod.resultAccBig", g_cfg.resultAccBig ? 1 : 0);
-    prefSetInt("PhiMeMod.correctSound", g_cfg.correctSound ? 1 : 0);
-    prefSetInt("PhiMeMod.skin", g_cfg.skin ? 1 : 0);
-    prefSetInt("PhiMeMod.skinId", g_cfg.skinId);
-    prefSetInt("PhiMeMod.maskOn", g_cfg.maskOn ? 1 : 0);
-    prefSetInt("PhiMeMod.sketchNoise", g_cfg.sketchNoise ? 1 : 0);
-    prefSetInt("PhiMeMod.maskPct", g_cfg.maskPct);
-    prefSetInt("PhiMeMod.retryMode", g_cfg.retryMode);
-    prefSetInt("PhiMeMod.retryAcc", g_cfg.retryAcc);
-    prefSetInt("PhiMeMod.retryHp", g_cfg.retryHp);
-    prefSetInt("PhiMeMod.retryHpRule", g_cfg.retryHpRule);
-    prefSetInt("PhiMeMod.volTap", g_cfg.volTap);
-    prefSetInt("PhiMeMod.volDrag", g_cfg.volDrag);
-    prefSetInt("PhiMeMod.volFlick", g_cfg.volFlick);
+    if (sandboxActive()) PM_ONCE("config: saved PhiMe settings past the save sandbox");
+    prefSetIntRaw("PhiMeMod.autoplay", g_cfg.autoplay ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.practice", g_cfg.practice ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.practiceSpeed", g_cfg.practiceSpeed);
+    prefSetIntRaw("PhiMeMod.practiceLoop", g_cfg.practiceLoop ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.practiceKeepPitch", g_cfg.practiceKeepPitch ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.resumePreview", g_cfg.resumePreview ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.resumePreviewTenths", g_cfg.resumePreviewTenths);
+    prefSetIntRaw("PhiMeMod.accShow", g_cfg.accShow ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.accMode", g_cfg.accMode);
+    prefSetIntRaw("PhiMeMod.accSwap", g_cfg.accSwap ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.judgeShow", g_cfg.judgeShow ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.hideScore", g_cfg.hideScore ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.offsetBar", g_cfg.offsetBar ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.offsetSize", g_cfg.offsetSize);
+    prefSetIntRaw("PhiMeMod.offsetTrail", g_cfg.offsetTrail ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.earlyLate", g_cfg.earlyLate ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.earlyLatePerfect", g_cfg.earlyLatePerfect ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.practiceFlow", g_cfg.practiceFlow);
+    prefSetIntRaw("PhiMeMod.fastLoad", g_cfg.fastLoad ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.fastResult", g_cfg.fastResult ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.critical", g_cfg.critical ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.course", g_cfg.course ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.lang", g_cfg.lang);
+    prefSetIntRaw("PhiMeMod.gameLang", g_cfg.gameLang ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.gameSerif", g_cfg.gameSerif ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.resultAccBig", g_cfg.resultAccBig ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.correctSound", g_cfg.correctSound ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.skin", g_cfg.skin ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.skinId", g_cfg.skinId);
+    prefSetIntRaw("PhiMeMod.maskOn", g_cfg.maskOn ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.maskPause", g_cfg.maskPause ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.sketchNoise", g_cfg.sketchNoise ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.maskPct", g_cfg.maskPct);
+    prefSetIntRaw("PhiMeMod.retryMode", g_cfg.retryMode);
+    prefSetIntRaw("PhiMeMod.retryAcc", g_cfg.retryAcc);
+    prefSetIntRaw("PhiMeMod.retryHp", g_cfg.retryHp);
+    prefSetIntRaw("PhiMeMod.retryHpRule", g_cfg.retryHpRule);
+    prefSetIntRaw("PhiMeMod.volTap", g_cfg.volTap);
+    prefSetIntRaw("PhiMeMod.volDrag", g_cfg.volDrag);
+    prefSetIntRaw("PhiMeMod.volFlick", g_cfg.volFlick);
+    prefSetIntRaw("PhiMeMod.devMode", g_cfg.devMode ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.devFps", g_cfg.devFps ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.devRec", g_cfg.devRec ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.devBgFps", g_cfg.devBgFps ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.devBgAlpha", g_cfg.devBgAlpha);
+    prefSetIntRaw("PhiMeMod.devStutter", g_cfg.devStutter ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.devStutterMs", g_cfg.devStutterMs);
     setFontLanguage(g_cfg.lang == 1);
     prefSave();
 }
@@ -154,14 +190,6 @@ static int listView(Obj* list, Obj*** out) {
     if (!items || n <= 0 || (uintptr_t)n > items->max_length) return 0;
     *out = (Obj**)arrayData(items);
     return n;
-}
-
-template <typename F>
-static void eachInList(Obj* list, F fn) {
-    Obj** e = nullptr;
-    int n = listView(list, &e);
-    for (int i = 0; i < n; i++)
-        if (e[i]) fn(e[i]);
 }
 
 // ---- block human judging while autoplay runs ----
@@ -217,24 +245,67 @@ static void autoplayTick(Obj* num) {
     g_prevNow = now;
     const float lead = dt * 0.5f;  // centre the hit inside the frame
 
-    eachInList(fld<Obj*>(num, O.numClick), [&](Obj* c) {
+    Obj** e = nullptr;
+    int cnt = listView(fld<Obj*>(num, O.numClick), &e);
+    for (int i = 0; i < cnt; i++) {
+        if (i + 8 < cnt && e[i + 8]) __builtin_prefetch((char*)e[i + 8] + O.clickNote);
+        if (i + 4 < cnt && e[i + 4]) {
+            Obj* pn = fld<Obj*>(e[i + 4], O.clickNote);
+            if (pn) __builtin_prefetch((char*)pn + O.noteTime);
+        }
+        Obj* c = e[i];
+        if (!c) continue;
         Obj* n = fld<Obj*>(c, O.clickNote);
-        if (n && !fld<bool>(n, O.noteJudged) && fld<float>(n, O.noteTime) - now <= lead) fld<bool>(n, O.noteJudged) = true;
-    });
-    eachInList(fld<Obj*>(num, O.numHold), [&](Obj* h) {
-        Obj* n = fld<Obj*>(h, O.holdNote);
-        if (n && !fld<bool>(n, O.noteJudged) && fld<float>(n, O.noteTime) - now <= lead) fld<bool>(n, O.noteJudged) = true;
+        if (n && fld<float>(n, O.noteTime) - now <= lead && !fld<bool>(n, O.noteJudged)) fld<bool>(n, O.noteJudged) = true;
+    }
+
+    cnt = listView(fld<Obj*>(num, O.numHold), &e);
+    for (int i = 0; i < cnt; i++) {
+        if (i + 8 < cnt && e[i + 8]) {
+            __builtin_prefetch((char*)e[i + 8] + O.holdNote);
+            __builtin_prefetch((char*)e[i + 8] + O.holdJudged);
+        }
+        if (i + 4 < cnt && e[i + 4]) {
+            Obj* pn = fld<Obj*>(e[i + 4], O.holdNote);
+            if (pn) __builtin_prefetch((char*)pn + O.noteTime);
+        }
+        Obj* h = e[i];
+        if (!h) continue;
         if (fld<bool>(h, O.holdJudged)) fld<int>(h, O.holdSafe) = 3;  // a "finger" never leaves the hold
-    });
-    eachInList(fld<Obj*>(num, O.numDrag), [&](Obj* d) {
+        Obj* n = fld<Obj*>(h, O.holdNote);
+        if (n && fld<float>(n, O.noteTime) - now <= lead && !fld<bool>(n, O.noteJudged)) fld<bool>(n, O.noteJudged) = true;
+    }
+
+    cnt = listView(fld<Obj*>(num, O.numDrag), &e);
+    for (int i = 0; i < cnt; i++) {
+        if (i + 8 < cnt && e[i + 8]) {
+            __builtin_prefetch((char*)e[i + 8] + O.dragJudged);
+            __builtin_prefetch((char*)e[i + 8] + O.dragNote);
+        }
+        if (i + 4 < cnt && e[i + 4] && !fld<bool>(e[i + 4], O.dragJudged)) {
+            Obj* pn = fld<Obj*>(e[i + 4], O.dragNote);
+            if (pn) __builtin_prefetch((char*)pn + O.noteTime);
+        }
+        Obj* d = e[i];
+        if (!d || fld<bool>(d, O.dragJudged)) continue;
         Obj* n = fld<Obj*>(d, O.dragNote);
-        float dlt = n ? fld<float>(n, O.noteTime) - now : 1;
-        if (n && !fld<bool>(d, O.dragJudged) && dlt <= 0.08f && dlt >= -0.08f) fld<bool>(d, O.dragJudged) = true;
-    });
-    eachInList(fld<Obj*>(num, O.numFlick), [&](Obj* f) {
+        if (!n) continue;
+        float dlt = fld<float>(n, O.noteTime) - now;
+        if (dlt <= 0.08f && dlt >= -0.08f) fld<bool>(d, O.dragJudged) = true;
+    }
+
+    cnt = listView(fld<Obj*>(num, O.numFlick), &e);
+    for (int i = 0; i < cnt; i++) {
+        if (i + 8 < cnt && e[i + 8]) __builtin_prefetch((char*)e[i + 8] + O.flickNote);
+        if (i + 4 < cnt && e[i + 4]) {
+            Obj* pn = fld<Obj*>(e[i + 4], O.flickNote);
+            if (pn) __builtin_prefetch((char*)pn + O.noteTime);
+        }
+        Obj* f = e[i];
+        if (!f) continue;
         Obj* n = fld<Obj*>(f, O.flickNote);
-        if (n && !fld<bool>(n, O.noteFlick) && fld<float>(n, O.noteTime) - now <= 0.08f) fld<bool>(n, O.noteFlick) = true;
-    });
+        if (n && fld<float>(n, O.noteTime) - now <= 0.08f && !fld<bool>(n, O.noteFlick)) fld<bool>(n, O.noteFlick) = true;
+    }
 }
 
 // "CLAWD PLAYING…" badge at the bottom centre, with a little hopping Clawd
@@ -295,23 +366,44 @@ static void showBadge() {
 static void hk_PC_Start(Obj* self, const MethodInfo* m) {
     configLoad();
     sketchLevelStart(self);  // the frame callback handles the previous camera and the new level clock
-    bool replayLvl = replayLevelBegin();  // 回放 (from the result screen): never autoplay, never saved
-    g_levelAuto = !replayLvl && (g_cfg.autoplay || maskPreviewPending());  // the hide bar preview plays itself
-    g_prevNow = -1e9f;
-    LOG("level start, autoplay=%d", g_levelAuto);
-    // autoplay and practice runs never save (sandbox set before the original Start, which may save). The game's own
-    // course mode is never a practice level (1.3.2 and older: with 练习 on, its levels opened the section editor and
-    // blocked the result screen, so the course could not go on, and its results were dropped)
+    bool sbOk = sandboxReady();
+    bool replayLvl = sbOk && replayLevelBegin();  // 回放 (from the result screen): never autoplay, never saved
     // The game's own course mode is left completely alone: no sandbox, no autoplay, none of our level features
     // (1.5.6: it crashed on the 2nd song with the mod's level features on)
     bool challenge = challengeRunning();
-    if (challenge) g_levelAuto = false;
+    bool maskPrev = false;
+    if (replayLvl || challenge) maskPreviewDisarm(replayLvl ? "replay level" : "game challenge mode");
+    else if (!sbOk) maskPreviewDisarm("save protection unavailable");
+    else maskPrev = maskPreviewLevelBegin();  // only consumes an armed preview when this level is Rrhar'il AT
+    bool wantAuto = !replayLvl && !challenge && (g_cfg.autoplay || maskPrev);
+    if (!sbOk && (g_cfg.autoplay || g_cfg.practice || g_cfg.course || aprilfoolLevelActive())) {
+        PM_ONCE("sandbox: blocked isolated mode at level start because save protection is unavailable");
+        LOG("sandbox: refusing isolated mode(s) at level start (auto=%d prac=%d course=%d af=%d, missing: %s)",
+            (int)g_cfg.autoplay, g_cfg.practice, g_cfg.course, aprilfoolLevelActive(), sandboxMissingHooks());
+    }
+    g_levelAuto = sbOk && wantAuto;  // the hide bar preview plays itself
+    g_prevNow = -1e9f;
+    LOG("level start, autoplay=%d", g_levelAuto);
+    touchDiagLevel(self);
+    // autoplay and practice runs never save (sandbox set before the original Start, which may save). The game's own
+    // course mode is never a practice level (1.3.2 and older: with 练习 on, its levels opened the section editor and
+    // blocked the result screen, so the course could not go on, and its results were dropped)
     courseCleanLevel(challenge);
-    sandboxBegin(!challenge && (g_levelAuto || g_cfg.practice || maskPreviewPending() || replayLvl));
+    // 愚人节曲包 levels never reach the game's save either (their results go to aprilfool_records.txt)
+    if (!sbOk && aprilfoolLevelActive()) {
+        LOG("ERROR: aprilfool/removed level blocked before ProgressControl.Start: save sandbox unavailable (%s)",
+            sandboxMissingHooks());
+        practiceLeaveLevelWith(self);
+        return;
+    }
+    sandboxBegin(sbOk && !challenge &&
+                 (g_levelAuto || g_cfg.practice || maskPrev || replayLvl || aprilfoolLevelActive()));
     orig_PC_Start(self, m);
     courseLevelStart(self);  // after the original: it knows by then whether this is the game's own challenge
     if (!challenge && gameChallengeLevel()) {
         g_levelAuto = false;
+        maskPrev = false;
+        maskPreviewDisarm("game challenge mode (after Start)");
         sandboxBegin(false);  // its flag says challenge after all: its results are kept
         courseCleanLevel(true);
         LOG("level start: the game's course mode (seen after Start), sandbox off");
@@ -321,15 +413,18 @@ static void hk_PC_Start(Obj* self, const MethodInfo* m) {
         LOG("level start: the game's course mode, mod features off");
         return;
     }
-    if (g_levelAuto && !maskPreviewPending()) showBadge();  // (not on the hide bar preview)
+    levelBestSnapshot();  // pre-play best record snapshot (official / course / aprilfool / custom)
+    if (g_levelAuto && !maskPrev) showBadge();  // (not on the hide bar preview)
     replayLevelStart(self);  // before practice: a replay level runs on its seek / speed machinery
     practiceLevelStart(self);
     hitsoundLevelStart(self);
     latencyLevelStart(self);
     skipLevelStart(self);
     skinLevelStart(self);
+    eggLevelStart();  // (after the skin: its sounds are in SEPlayer's tables by then)
     maskLevelStart(self);
     retryLevelStart();
+    devmodeLevelStart(self);
 }
 
 bool autoplayInstall() {
@@ -391,8 +486,8 @@ bool autoplayInstall() {
     const MethodInfo* pcStart = findMethod(PC, "Start", 0);
     if (!numUpdate || !pcStart) return false;
 
-    orig_NUM_Update = (VoidFn)hookMethod(numUpdate, (void*)hk_NUM_Update);
-    orig_PC_Start = (VoidFn)hookMethod(pcStart, (void*)hk_PC_Start);
-    if (jcUpdate) orig_JC_Update = (VoidFn)hookMethod(jcUpdate, (void*)hk_JC_Update);
+    hookMethod(numUpdate, (void*)hk_NUM_Update, &orig_NUM_Update);
+    hookMethod(pcStart, (void*)hk_PC_Start, &orig_PC_Start);
+    if (jcUpdate) hookMethod(jcUpdate, (void*)hk_JC_Update, &orig_JC_Update);
     return true;
 }

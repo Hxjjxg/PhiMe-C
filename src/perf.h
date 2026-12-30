@@ -16,8 +16,13 @@ enum {
     PF_COUNT
 };
 
+enum { PF_CB_MAX = 64 };
+
 uint64_t perfNow();                     // ns, monotonic
+bool perfActive();                      // true only while level perf logging is active
 void perfAdd(int slot, uint64_t ns);    // main thread
+void perfCbRegister(int slot, const void* addr, const char* file, const char* expr);  // main thread
+void perfCbAdd(int slot, uint64_t ns);  // main thread
 void perfFrame();                       // once per frame (unity.cpp frameDispatch)
 long long perfHeapUsed();                 // managed heap in use (bytes; 0 if unknown)
 void perfAlloc(int slot, long long usedBefore);  // heap growth since usedBefore, booked to slot

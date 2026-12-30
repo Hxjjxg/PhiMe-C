@@ -12,6 +12,7 @@
 // Normal play only: never with autoplay, practice, the hide bar preview, or the game's own course mode.
 // A restart reloads the active scene; nothing is saved for the abandoned run.
 #include "mod.h"
+#include "record_lookup.h"
 
 using namespace il2cpp;
 using namespace unity;
@@ -99,17 +100,21 @@ static float bestAcc() {
     Obj* gi = nullptr;
     if (R.giMain) il2cpp_field_static_get_value(R.giMain, &gi);
     Obj* lsi = gi && R.giLsi >= 0 ? fld<Obj*>(gi, R.giLsi) : nullptr;
-    Il2CppString* id = lsi ? fld<Il2CppString*>(lsi, R.lsiId) : nullptr;
-    Il2CppString* lv = lsi ? fld<Il2CppString*>(lsi, R.lsiLv) : nullptr;
+    Il2CppString* id = lsi && R.lsiId >= 0 ? fld<Il2CppString*>(lsi, R.lsiId) : nullptr;
+    Il2CppString* lv = lsi && R.lsiLv >= 0 ? fld<Il2CppString*>(lsi, R.lsiLv) : nullptr;
     if (!id || !lv) return -1;
-    if (courseLevelActive()) {  // course judging keeps its own records
-        char a[160], b[16];
-        utf8(id, a, sizeof a);
-        utf8(lv, b, sizeof b);
-        int s = 0;
-        float acc = 0;
-        bool c = false;
-        courseRecGet(a, b, &s, &acc, &c);
+    char a[160], b[16];
+    if (utf8(id, a, sizeof a) <= 0 || utf8(lv, b, sizeof b) <= 0) return -1;
+    float acc = 0;
+    int src = REC_SRC_NONE;
+    if (levelBestGet(a, b, courseLevelActive(), nullptr, &acc, &src)) {
+        if (src == REC_SRC_APRILFOOL || src == REC_SRC_CUSTOM) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG("retry: 推分 using %s best accuracy %.4f%%", recordSourceName(src), acc);
+            }
+        }
         return acc;
     }
     if (!R.getRec || R.recA < 0) return -1;
@@ -141,12 +146,13 @@ static Color modeColor() {
 }
 // 1.5.15: the text goes under the chart. The canvas is sorted with the world by the main camera, on the notes'
 // sorting layer (and object layer), one below the lowest of a note's and a judge line's sorting order.
-static void underChart(Obj* root) {
-    if (g_under) return;
+// Returns 0 if notes are not created yet (try again), 1 once placed under the chart, 2 if it cannot be placed.
+int retryPlaceUnderChart(Obj* root, const char* tag) {
+    if (!alive(root)) return 0;
     static Il2CppClass *Canvas = findClass("UnityEngine", "Canvas"), *Cam = findClass("UnityEngine", "Camera"),
                        *Ren = findClass("UnityEngine", "Renderer"), *GO = findClass("UnityEngine", "GameObject");
     static const char* noteCls[] = {"ClickControl", "DragControl", "FlickControl"};
-    if (!Canvas || !Cam || !Ren || !GO) return;
+    if (!Canvas || !Cam || !Ren || !GO) return 2;
     static const MethodInfo *mode = findMethod(Canvas, "set_renderMode", 1), *cam = findMethod(Canvas, "set_worldCamera", 1),
                             *dist = findMethod(Canvas, "set_planeDistance", 1),
                             *layer = findMethod(Canvas, "set_sortingLayerID", 1), *order = findMethod(Canvas, "set_sortingOrder", 1),
@@ -157,9 +163,9 @@ static void underChart(Obj* root) {
     Obj* cv = getComponent(gameObject(root), Canvas);
     Obj* mc = camMain ? callm<Obj*>(camMain) : nullptr;
     if (!cv || !alive(mc) || !mode || !cam || !layer || !order || !rLayer || !rOrder) {
-        LOG("retry: text stays on top (canvas %d camera %d methods %d)", cv != nullptr, alive(mc), mode && cam && layer && order);
-        g_under = 2;
-        return;
+        LOG("%s: text stays on top (canvas %d camera %d methods %d)", tag, cv != nullptr, alive(mc),
+            mode && cam && layer && order);
+        return 2;
     }
     // note renderers (tap / drag / flick, hold head and body: 1.5.17, holds can sort lower) and a judge line renderer
     Obj* note = nullptr;
@@ -184,8 +190,8 @@ static void underChart(Obj* root) {
     int jlOff = JL ? fieldOffset(JL, "_judgeLineSpriteRenderer") : -1;
     Obj* jl = jlOff >= 0 ? findObjectOfType(JL) : nullptr;
     Obj* line = jl && alive(fld<Obj*>(jl, jlOff)) ? fld<Obj*>(jl, jlOff) : nullptr;
-    // wait for the notes (not just a judge line): none are made at the level start, retryScore tries again
-    if (!note) return;
+    // wait for the notes (not just a judge line): none are made at the level start, caller tries again
+    if (!note) return 0;
     Obj* ref = note;
     int sl = callm<int>(rLayer, ref);
     int o = 32767;
@@ -202,9 +208,13 @@ static void underChart(Obj* root) {
     callm<void>(layer, cv, sl);
     callm<void>(order, cv, o - 1);
     if (goLayer && goSetLayer) callm<void>(goSetLayer, gameObject(root), callm<int>(goLayer, gameObject(ref)));
-    g_under = 1;
-    LOG("retry: text under the chart (sorting layer %d, order %d; note %s, line %s)", sl, o - 1, note ? "yes" : "no",
+    LOG("%s: text under the chart (sorting layer %d, order %d; note %s, line %s)", tag, sl, o - 1, note ? "yes" : "no",
         line ? "yes" : "no");
+    return 1;
+}
+static void underChart(Obj* root) {
+    if (g_under) return;
+    g_under = retryPlaceUnderChart(root, "retry");
 }
 
 static void buildText(Obj* sc) {
@@ -351,13 +361,19 @@ static const char* ruleDesc(int r) {
     default: return T("大 P 不扣血，小 P −1，Good −5，Bad / Miss −10", "Critical costs nothing, Perfect −1, Good −5, Bad / Miss −10");
     }
 }
-static void paintPage() {
+// The white thumbs glide under the chosen mode / rule, labels and the dimmed groups change over a moment
+// (snap: the first paint). Before 1.5.53 they all switched at once.
+static Handle g_modeThumb, g_ruleThumb;
+static Vec2 g_modeAt[6], g_ruleAt[3];
+static void paintPage(bool snap = false) {
+    Obj* mt = (Obj*)g_modeThumb.get();
+    if (alive(mt) && g_cfg.retryMode >= 0 && g_cfg.retryMode < 6) uiGlide(rt(mt), g_modeAt[g_cfg.retryMode]);
+    Obj* rth = (Obj*)g_ruleThumb.get();
+    if (alive(rth) && g_cfg.retryHpRule >= 0 && g_cfg.retryHpRule < 3) uiGlide(rt(rth), g_ruleAt[g_cfg.retryHpRule]);
     for (int i = 0; i < 6; i++) {
-        Obj* o = (Obj*)g_opt[i].get();
         Obj* l = (Obj*)g_optLabel[i].get();
         bool on = g_cfg.retryMode == i;
-        if (alive(o)) setColor(o, rgb(on ? 0xFFFFFF : C_SEG));
-        if (alive(l)) setColor(l, rgb(on ? C_TEXT : C_MUTED));
+        if (alive(l)) uiTint(l, rgb(on ? C_TEXT : C_MUTED), snap);
     }
     Obj* v = (Obj*)g_accVal.get();
     if (alive(v)) {
@@ -366,7 +382,7 @@ static void paintPage() {
         setText(v, b);
     }
     Obj* grp = (Obj*)g_accGroup.get();
-    if (alive(grp)) setGroupAlpha(grp, g_cfg.retryMode == RETRY_ACC ? 1.f : 0.35f);
+    if (alive(grp)) uiFadeGroup(grp, g_cfg.retryMode == RETRY_ACC ? 1.f : 0.35f, snap);
     Obj* hv = (Obj*)g_hpVal.get();
     if (alive(hv)) {
         char b[16];
@@ -375,16 +391,14 @@ static void paintPage() {
         setText(hv, b);
     }
     for (int i = 0; i < 3; i++) {
-        Obj* o = (Obj*)g_rule[i].get();
         Obj* l = (Obj*)g_ruleLabel[i].get();
         bool on = g_cfg.retryHpRule == i;
-        if (alive(o)) setColor(o, rgb(on ? 0xFFFFFF : C_SEG));
-        if (alive(l)) setColor(l, rgb(on ? C_TEXT : C_MUTED));
+        if (alive(l)) uiTint(l, rgb(on ? C_TEXT : C_MUTED), snap);
     }
     Obj* rd = (Obj*)g_ruleDesc.get();
     if (alive(rd)) setText(rd, ruleDesc(g_cfg.retryHpRule));
     Obj* hg = (Obj*)g_hpGroup.get();
-    if (alive(hg)) setGroupAlpha(hg, g_cfg.retryMode == RETRY_HP ? 1.f : 0.35f);
+    if (alive(hg)) uiFadeGroup(hg, g_cfg.retryMode == RETRY_HP ? 1.f : 0.35f, snap);
     Obj* d = (Obj*)g_desc.get();
     if (alive(d)) setText(d, modeDesc(g_cfg.retryMode));
 }
@@ -490,11 +504,13 @@ static void onHpType(void*) {
 
 static void closePage(void*) {
     Obj* r = (Obj*)g_pgRoot.get();
-    if (alive(r)) uiFadeAway(r, (Obj*)g_pgCard.get());
+    bool was = alive(r);
+    if (was) uiFadeAway(r, (Obj*)g_pgCard.get());
     g_pgRoot.clear(), g_pgCard.clear(), g_accVal.clear(), g_accGroup.clear(), g_desc.clear();
-    g_hpGroup.clear(), g_hpVal.clear(), g_ruleDesc.clear();
+    g_hpGroup.clear(), g_hpVal.clear(), g_ruleDesc.clear(), g_modeThumb.clear(), g_ruleThumb.clear();
     for (int i = 0; i < 6; i++) g_opt[i].clear(), g_optLabel[i].clear();
     for (int i = 0; i < 3; i++) g_rule[i].clear(), g_ruleLabel[i].clear();
+    if (was) panelRefresh();  // the 游玩 page's row says which mode is on
 }
 bool retryPageOpen() { return g_pgRoot.h && alive((Obj*)g_pgRoot.get()); }
 void retryOpenPage() {
@@ -522,9 +538,11 @@ void retryOpenPage() {
     y -= 64;
     const float ow = 144, oh = 50, total = 6 * ow + 8;
     Obj* seg = image(card, "seg", SPR_ROUND, rgb(C_SEG), Vec2{0.5f, 0.5f}, Vec2{0, y}, Vec2{total, oh + 8}, 16);
+    for (int i = 0; i < 6; i++) g_modeAt[i] = Vec2{-total / 2 + 4 + ow * (i + 0.5f), 0};
+    int m0 = g_cfg.retryMode >= 0 && g_cfg.retryMode < 6 ? g_cfg.retryMode : 0;
+    g_modeThumb.set(image(rt(seg), "thumb", SPR_ROUND, rgb(0xFFFFFF), Vec2{0.5f, 0.5f}, g_modeAt[m0], Vec2{ow, oh}, 12));
     for (int i = 0; i < 6; i++) {
-        Obj* o = image(rt(seg), "opt", SPR_ROUND, rgb(C_SEG), Vec2{0.5f, 0.5f}, Vec2{-total / 2 + 4 + ow * (i + 0.5f), 0},
-                       Vec2{ow, oh}, 12, true);
+        Obj* o = image(rt(seg), "opt", SPR_ROUND, rgb(C_SEG, 0), Vec2{0.5f, 0.5f}, g_modeAt[i], Vec2{ow, oh}, 12, true);
         Obj* l = text(rt(o), retryModeName(i), 21, rgb(C_MUTED), MiddleCenter, false, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f},
                       Vec2{0, 1}, Vec2{ow, oh});
         g_opt[i].set(o);
@@ -570,9 +588,11 @@ void retryOpenPage() {
              Vec2{200, 36});
         const float rw = 150, rh = 46, rt3 = 3 * rw + 8;
         Obj* rs = image(hp, "rules", SPR_ROUND, rgb(C_SEG), Vec2{0.5f, 0.5f}, Vec2{cx, y}, Vec2{rt3, rh + 8}, 15);
+        for (int i = 0; i < 3; i++) g_ruleAt[i] = Vec2{-rt3 / 2 + 4 + rw * (i + 0.5f), 0};
+        int r0 = g_cfg.retryHpRule >= 0 && g_cfg.retryHpRule < 3 ? g_cfg.retryHpRule : 0;
+        g_ruleThumb.set(image(rt(rs), "thumb", SPR_ROUND, rgb(0xFFFFFF), Vec2{0.5f, 0.5f}, g_ruleAt[r0], Vec2{rw, rh}, 11));
         for (int i = 0; i < 3; i++) {
-            Obj* o = image(rt(rs), "rule", SPR_ROUND, rgb(C_SEG), Vec2{0.5f, 0.5f}, Vec2{-rt3 / 2 + 4 + rw * (i + 0.5f), 0},
-                           Vec2{rw, rh}, 11, true);
+            Obj* o = image(rt(rs), "rule", SPR_ROUND, rgb(C_SEG, 0), Vec2{0.5f, 0.5f}, g_ruleAt[i], Vec2{rw, rh}, 11, true);
             Obj* l = text(rt(o), hpRuleName(i), 21, rgb(C_MUTED), MiddleCenter, false, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f},
                           Vec2{0, 1}, Vec2{rw, rh});
             g_rule[i].set(o);
@@ -592,7 +612,7 @@ void retryOpenPage() {
     text(card, T("只在普通游玩生效：自动游玩、练习和游戏自带的课题模式不会重开。", "Normal play only: never with autoplay, practice or the game's course mode."),
          17, rgb(C_MUTED), MiddleLeft, false, Vec2{0, 0.5f}, Vec2{0, 0.5f}, Vec2{pad, -H / 2 + 44}, Vec2{W - 2 * pad - 180, 30});
     button(card, T("完成", "Done"), Vec2{W / 2 - pad - 70, -H / 2 + 46}, 140, true, closePage, nullptr);
-    paintPage();
+    paintPage(true);
 }
 
 bool retryInstall() {

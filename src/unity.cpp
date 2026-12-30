@@ -1,4 +1,5 @@
 #include "unity.h"
+#include "core_sync.h"
 #include "perf.h"
 
 using namespace il2cpp;
@@ -13,7 +14,7 @@ static struct {
         *texWrap, *texFilter, *spriteCreate, *imgSprite, *imgType, *imgPPUMul, *gColor, *gRaycast, *txtFont, *txtGetFont,
         *txtText, *txtGetText, *txtGetSize, *txtGetAlign, *txtPrefH, *txtPrefW, *txtSize, *txtAlign, *txtStyle, *txtHOverflow, *txtVOverflow, *btnOnClick, *addListener,
         *targetGraphic, *cvMode, *cvOrder, *csMode, *csRef, *csMatch, *shColor, *shDist, *findObjOfType,
-        *builtinRes, *unscaledDt, *prefGet, *prefSet, *prefSave, *prefGetStr, *loadScene, *activeScene, *goActiveSelf,
+        *builtinRes, *unscaledDt, *prefGet, *prefSet, *prefSave, *prefGetStr, *prefHasKey, *loadScene, *activeScene, *goActiveSelf,
         *goTransform, *localEuler, *getRect, *animTrigger, *addWillRender, *getAnchorMin, *getAnchorMax,
         *getPivot, *getAnchoredPos, *getSizeDelta, *trParent, *bhEnabled, *touchCount, *getTouch, *scrW, *scrH, *scrDpi,
         *asGetTime, *asSetTime, *asPitch, *asPlaying, *getComp, *compsInChildren, *instantiate, *objName,
@@ -109,6 +110,7 @@ bool init() {
     U.prefSet = findMethod(PlayerPrefs, "SetInt", 2);
     U.prefSave = findMethod(PlayerPrefs, "Save", 0);
     U.prefGetStr = findMethod(PlayerPrefs, "GetString", 2);
+    U.prefHasKey = findMethod(PlayerPrefs, "HasKey", 1);
     Il2CppClass* SceneManager = findClass("UnityEngine.SceneManagement", "SceneManager");
     U.loadScene = findMethod(SceneManager, "LoadScene", 1, IL2CPP_TYPE_STRING);
     U.activeScene = findMethod(SceneManager, "GetActiveScene", 0);
@@ -363,6 +365,13 @@ Obj* image(Obj* parent, const char* name, SpriteKind kind, Color c, Vec2 anchor,
 void setRadius(Obj* img, float radius) {
     if (alive(img) && U.imgPPUMul && radius > 0) callm<void>(U.imgPPUMul, img, 48.f / radius);
 }
+void setSprite(Obj* img, Obj* s) {
+    if (alive(img) && U.imgSprite) callm<void>(U.imgSprite, img, s);
+}
+Obj* clipChildren(Obj* r) {
+    static Il2CppClass* M = findClass("UnityEngine.UI", "RectMask2D");
+    return M && alive(r) ? addComponent(gameObject(r), M) : nullptr;
+}
 
 // ---------- drawn text ----------
 // The mod's own texts are drawn by glyphs.cpp (Source Serif 4 + Noto Sans SC) into a texture shown by a RawImage
@@ -373,6 +382,8 @@ void setRadius(Obj* img, float radius) {
 namespace glyphs {
 bool ready();
 float measure(const char* s, float px, bool bold, float wrap, float* height, bool marker=false);
+bool renderAlpha(const char* s, float px, bool bold, float wrap, int align, int pad, unsigned char** alpha, int* w,
+                 int* h, float* textW, float* textH, bool marker=false);
 bool render(const char* s, float px, bool bold, float wrap, int align, int pad, unsigned char** rgba, int* w, int* h,
             float* textW, float* textH, bool marker=false);
 }  // namespace glyphs
@@ -388,7 +399,7 @@ struct DText {
 static DText* g_dt = nullptr;
 static int g_dtN = 0, g_dtCap = 0;
 static Il2CppClass* g_RawImage = nullptr;
-static const MethodInfo *g_rawTex = nullptr, *g_tex4 = nullptr;
+static const MethodInfo *g_rawTex = nullptr, *g_tex4 = nullptr, *g_loadRawTex = nullptr;
 
 static char* dupStr(const char* s) {
     size_t n = s ? strlen(s) : 0;
@@ -433,6 +444,8 @@ static bool dtReady() {
     g_rawTex = g_RawImage ? findMethod(g_RawImage, "set_texture", 1) : nullptr;
     static const char* const sig[] = {"Int32", "Int32", "TextureFormat", "Boolean"};
     g_tex4 = findMethodSig(U.Texture2D, ".ctor", 4, sig);
+    static const char* const rawSig[] = {"IntPtr", "Int32"};
+    g_loadRawTex = findMethodSig(U.Texture2D, "LoadRawTextureData", 2, rawSig);
     if (!g_RawImage || !g_rawTex || !g_tex4 || !U.Color32 || !glyphs::ready()) {
         LOG("text: own drawing unavailable (RawImage %d, Texture2D ctor %d), Unity fonts used", g_rawTex != nullptr,
             g_tex4 != nullptr);
@@ -455,6 +468,45 @@ static float dtDensity(Obj* t) {
     return d < 1 ? 1 : d > 4 ? 4 : d;
 }
 
+struct DtRgbaBuffer {
+    unsigned char* data = nullptr;
+    size_t capacity = 0;
+
+    unsigned char* acquire(size_t bytes) {
+        if (bytes > capacity) {
+            auto* next = (unsigned char*)malloc(bytes);
+            if (!next) return nullptr;
+            free(data);
+            data = next;
+            capacity = bytes;
+        }
+        return data;
+    }
+
+    void releaseOversized() {
+        if (capacity <= 4u * 1024u * 1024u) return;
+        free(data);
+        data = nullptr;
+        capacity = 0;
+    }
+};
+static DtRgbaBuffer g_dtRgba;
+
+// Expand top-row-first 1-byte coverage into bottom-row-first white Color32 RGBA bytes.
+static void dtExpandAlphaToColor32FlipY(unsigned char* dst, const unsigned char* alpha, int W, int H) {
+    if (W <= 0 || H <= 0) return;
+    for (int y = 0; y < H; y++) {
+        const unsigned char* src = alpha + (size_t)(H - 1 - y) * (size_t)W;
+        unsigned char* out = dst + (size_t)y * (size_t)W * 4;
+        for (int x = 0; x < W; x++) {
+            out[x * 4] = 255;
+            out[x * 4 + 1] = 255;
+            out[x * 4 + 2] = 255;
+            out[x * 4 + 3] = src[x];
+        }
+    }
+}
+
 static void dtRender(DText& e) {
     Obj* t = (Obj*)e.text.get();
     if (!alive(t)) return;
@@ -472,11 +524,22 @@ static void dtRender(DText& e) {
     }
     const int pad = 2;
     int col = e.align % 3, row = e.align / 3;
-    unsigned char* rgba;
+    unsigned char* alpha;
     int W, H;
     float tw, th;
-    if (!glyphs::render(e.s, px, e.bold, wrapPx, col, pad, &rgba, &W, &H, &tw, &th, e.marker)) return;
+    if (!glyphs::renderAlpha(e.s, px, e.bold, wrapPx, col, pad, &alpha, &W, &H, &tw, &th, e.marker)) return;
     e.width = tw / d;
+    if (W <= 0 || H <= 0) {
+        free(alpha);
+        return;
+    }
+    int bytes = W * H * 4;
+    unsigned char* rgba = g_loadRawTex ? g_dtRgba.acquire(bytes) : nullptr;
+    Il2CppArray* px32 = g_loadRawTex ? nullptr : newArray(U.Color32, (uintptr_t)(W * H));
+    if (!rgba && !px32) {
+        free(alpha);
+        return;
+    }
     // the texture: reused while the size stays the same (a readout that changes every frame)
     Obj* tex = (Obj*)e.tex.get();
     if (!alive(tex) || e.texW != W || e.texH != H) {
@@ -485,8 +548,9 @@ static void dtRender(DText& e) {
         int fmt = 4;  // RGBA32
         bool mips = false;
         void* a[] = {&W, &H, &fmt, &mips};
-        if (!invokeSafe(g_tex4, tex, a)) {
-            free(rgba);
+        if (!tex || !invokeSafe(g_tex4, tex, a)) {
+            g_dtRgba.releaseOversized();
+            free(alpha);
             return;
         }
         if (U.texWrap) callm<void>(U.texWrap, tex, 1);  // clamp
@@ -494,11 +558,16 @@ static void dtRender(DText& e) {
         e.texW = W;
         e.texH = H;
     }
-    Il2CppArray* px32 = newArray(U.Color32, (uintptr_t)(W * H));
-    unsigned char* dst = (unsigned char*)arrayData(px32);
-    for (int y = 0; y < H; y++) memcpy(dst + (size_t)y * W * 4, rgba + (size_t)(H - 1 - y) * W * 4, (size_t)W * 4);  // bottom row first
-    free(rgba);
-    callm<void>(U.setPixels32, tex, px32);
+    dtExpandAlphaToColor32FlipY(rgba ? rgba : (unsigned char*)arrayData(px32), alpha, W, H);
+    free(alpha);
+    if (rgba) {
+        void* args[] = {&rgba, &bytes};
+        bool uploaded = invokeSafe(g_loadRawTex, tex, args);
+        g_dtRgba.releaseOversized();
+        if (!uploaded) return;
+    } else {
+        callm<void>(U.setPixels32, tex, px32);
+    }
     callm<void>(U.texApply, tex);
     Obj* raw = (Obj*)e.raw.get();
     if (!alive(raw)) {
@@ -771,6 +840,7 @@ void shadow(Obj* g, Color c, Vec2 d) {
 
 void onClick(Obj* go, Obj* targetGraphic, NativeCallback cb, void* user) {
     Obj* btn = addComponent(go, U.Button);
+    if (!btn) return;
     if (targetGraphic && U.targetGraphic) callm<void>(U.targetGraphic, btn, targetGraphic);
     Obj* evt = callm<Obj*>(U.btnOnClick, btn);
     Obj* action = makeUnityAction(cb, user);
@@ -795,6 +865,11 @@ bool isPhone() {
 }
 float uiScale() { return isPhone() ? 1.3f : 1.f; }
 float canvasH() { return 1080.f / uiScale(); }
+float canvasW() {
+    Vec2 s = screenSize();
+    float w = s.x > s.y ? s.x : s.y, h = s.x > s.y ? s.y : s.x;  // the game runs in landscape
+    return h > 0 ? canvasH() * w / h : canvasH() * 16 / 9;
+}
 
 static void fadeAdd(Obj* rt);
 Obj* overlayCanvas(const char* name, int order, float needH) {
@@ -876,6 +951,15 @@ static void fadeAdd(Obj* rt) {
     // no free slot: shown at once, as before
 }
 
+void uiShowNow(Obj* rt) {
+    for (FadeEntry& e : g_fades) {
+        if (e.root.get() != rt) continue;
+        e.a = e.target = 1;
+        setGroupAlpha((Obj*)e.group.get(), 1);
+        return;
+    }
+}
+
 void uiFadeAway(Obj* rt, Obj* zoom) {
     if (!alive(rt)) return;
     for (FadeEntry& e : g_fades) {
@@ -901,6 +985,7 @@ struct Glide {
 };
 static Glide g_glides[64];
 static bool g_glideTicking = false;
+static void tweenTick(float dt);  // (tints and group fades, below: the same ticker)
 static void glideApply(Glide& g) {
     Obj* r = (Obj*)g.rt.get();
     if (g.bar) {
@@ -937,6 +1022,7 @@ static void glideTick(void*) {
         }
         glideApply(g);
     }
+    tweenTick(dt);
 }
 static void glideTo(Obj* r, float x, float y, bool bar, float h) {
     if (!alive(r)) return;
@@ -984,6 +1070,101 @@ static void glideTo(Obj* r, float x, float y, bool bar, float h) {
 }
 void uiGlide(Obj* rt, Vec2 pos) { glideTo(rt, pos.x, pos.y, false, 0); }
 void uiGlideBar(Obj* rt, float w, float h) { glideTo(rt, w, 0, true, h); }
+
+// ---------- tints and group fades: a short eased change from what it shows now ----------
+// Driven by glideTick (no per-frame slot of their own). A graphic's colour or a CanvasGroup's alpha.
+struct Tween {
+    Handle h;
+    Obj* raw;  // the same, for the lookup
+    bool group;
+    Color from, to;  // (a group: alpha in .a)
+    float t;
+};
+static Tween g_tweens[96];
+static const float kTweenTime = 0.16f;
+static void tweenTick(float dt) {
+    for (Tween& w : g_tweens) {
+        if (!w.raw) continue;
+        Obj* o = (Obj*)w.h.get();
+        if (!alive(o)) {
+            w.h.clear();
+            w.raw = nullptr;
+            continue;
+        }
+        w.t += dt / kTweenTime;
+        float t = w.t >= 1 ? 1 : w.t, e = t * t * (3 - 2 * t);
+        if (w.group) {
+            setGroupAlpha(o, w.from.a + (w.to.a - w.from.a) * e);
+        } else {
+            Color c{w.from.r + (w.to.r - w.from.r) * e, w.from.g + (w.to.g - w.from.g) * e,
+                    w.from.b + (w.to.b - w.from.b) * e, w.from.a + (w.to.a - w.from.a) * e};
+            setColor(o, c);
+        }
+        if (w.t >= 1) {
+            w.h.clear();
+            w.raw = nullptr;
+        }
+    }
+}
+static Tween* tweenFind(Obj* o, bool group) {
+    for (Tween& w : g_tweens)
+        if (w.raw == o && w.group == group) return &w;
+    return nullptr;
+}
+static void tweenStart(Obj* o, bool group, Color from, Color to) {
+    Tween* w = tweenFind(o, group);
+    if (!w)
+        for (Tween& e : g_tweens)
+            if (!e.raw) {
+                w = &e;
+                break;
+            }
+    if (!w) {  // no slot: at once
+        if (group) setGroupAlpha(o, to.a);
+        else setColor(o, to);
+        return;
+    }
+    w->h.set(o);
+    w->raw = o;
+    w->group = group;
+    w->from = from;
+    w->to = to;
+    w->t = 0;
+    if (!g_glideTicking) {
+        g_glideTicking = true;
+        onEveryFrame(glideTick);
+    }
+}
+static bool near(float a, float b) { return (a - b) * (a - b) < 1e-6f; }
+void uiTint(Obj* g, Color c, bool snap) {
+    if (!alive(g)) return;
+    if (snap || !U.gGetColor) {
+        Tween* w = tweenFind(g, false);
+        if (w) w->h.clear(), w->raw = nullptr;
+        setColor(g, c);
+        return;
+    }
+    Color now = getColor(g);  // (in the middle of a change: from where it is)
+    if (near(now.r, c.r) && near(now.g, c.g) && near(now.b, c.b) && near(now.a, c.a)) {
+        Tween* w = tweenFind(g, false);
+        if (w) w->h.clear(), w->raw = nullptr;
+        return;
+    }
+    tweenStart(g, false, now, c);
+}
+void uiFadeGroup(Obj* cg, float a, bool snap) {
+    if (!alive(cg)) return;
+    static const MethodInfo* get = U.CanvasGroup ? findMethod(U.CanvasGroup, "get_alpha", 0) : nullptr;
+    if (snap || !get) {
+        Tween* w = tweenFind(cg, true);
+        if (w) w->h.clear(), w->raw = nullptr;
+        setGroupAlpha(cg, a);
+        return;
+    }
+    float now = callm<float>(get, cg);
+    if (near(now, a)) return;
+    tweenStart(cg, true, Color{0, 0, 0, now}, Color{0, 0, 0, a});
+}
 
 // the game's scene wipe: CutOut (leaving a scene) / CutIn (entering one), from the Instantiate hook
 void uiFadeOnClone(Obj* src, Obj* clone) {
@@ -1589,6 +1770,16 @@ void scrollAreaSetHeight(Obj* content, float contentH) {
     if (sr && setV && rectOf(vp, &r)) callm<void>(setV, sr, contentH > r.h + 1);
 }
 
+// While a fold animates, the ScrollRect must not touch the content (its elastic pull moved the page's top edge).
+void scrollAreaHold(Obj* content, bool hold) {
+    Obj* vp = alive(content) ? parentOf(content) : nullptr;
+    Obj* sr = SR && alive(vp) ? getComponent(gameObject(vp), SR) : nullptr;
+    if (!sr) return;
+    static const MethodInfo* stop = findMethod(SR, "StopMovement", 0);
+    if (hold && stop) callm<void>(stop, sr);
+    setEnabled(sr, !hold);
+}
+
 Obj* scrollArea(Obj* parentRT, const char* name, Vec2 pos, Vec2 size, float contentH) {
     if (!g_srLooked) {
         g_srLooked = true;
@@ -1703,13 +1894,10 @@ void ensureEventSystem() {
 }
 
 // One managed delegate fans out to every native per-frame callback.
-static NativeCallback g_frameCbs[32];
-static int g_frameCbCount = 0;
-// the game's course mode: only this one callback runs (it watches song select), the others wait
-static NativeCallback g_frameAlways = nullptr;
-static NativeCallback g_frameCleanup = nullptr;
-static bool (*g_frameCleanCheck)() = nullptr;
+static PmFrameRegistry<PF_CB_MAX> g_frameReg;
 static Handle g_frameDelegate;
+static int g_frameDelegateInit = 0;
+static bool g_nullFrameCbLogged = false;
 // Watchdog: a plain thread (no Unity, no IL2CPP) that notices when the main thread stops drawing frames, e.g. the
 // game's own blocking WebClient.DownloadFile in the cloud sync, and logs how long it stayed stuck.
 static volatile int g_mainTick = 0;
@@ -1777,9 +1965,24 @@ static void mainThreadSample(int stuck) {
             LOG("watchdog:   #%d %s+0x%lx", i, img, (unsigned long)(pcs[i] - (uint64_t)d.fbase));
     }
 }
+// UIApplication.applicationState: tells "the app is in the background" from a real freeze (a plain getter)
+static const char* appStateText() {
+    typedef void* (*GetClassFn)(const char*);
+    typedef void* (*SelFn)(const char*);
+    static GetClassFn getClass = (GetClassFn)dlsym(PM_RTLD_DEFAULT, "objc_getClass");
+    static SelFn sel = (SelFn)dlsym(PM_RTLD_DEFAULT, "sel_registerName");
+    static void* send = dlsym(PM_RTLD_DEFAULT, "objc_msgSend");
+    void* cls = getClass ? getClass("UIApplication") : nullptr;
+    if (!cls || !sel || !send) return "unknown";
+    void* app = ((void* (*)(void*, void*))send)(cls, sel("sharedApplication"));
+    if (!app) return "unknown";
+    long st = ((long (*)(void*, void*))send)(app, sel("applicationState"));
+    return st == 0 ? "active" : st == 1 ? "inactive" : st == 2 ? "background" : "unknown";
+}
 #else
 static void mainThreadMark() {}
 static void mainThreadSample(int) {}
+static const char* appStateText() { return "not read on Android"; }
 #endif
 static void* watchdog(void*) {
     int last = g_mainTick, stuck = 0;
@@ -1792,7 +1995,7 @@ static void* watchdog(void*) {
             last = now;
         } else if (now > 0) {
             stuck++;
-            if (stuck == 3 || stuck == 10 || stuck % 30 == 0) LOG("watchdog: no frame for %d s (main thread blocked, or the app is in the background)", stuck);
+            if (stuck == 3 || stuck == 10 || stuck % 30 == 0) LOG("watchdog: no frame for %d s (main thread blocked, or the app is in the background), app state: %s", stuck, appStateText());
             // two samples: the same place twice = a loop or a wait there (in the background the main thread idles
             // in the run loop, which these show too)
             if (stuck == 3 || stuck == 10) mainThreadSample(stuck);
@@ -1816,39 +2019,120 @@ static void frameDispatch(void*) {
     perfFrame();  // closes the last frame's numbers
     PerfScope ps(PF_CALLBACKS);
     PerfAllocScope pa(PF_CALLBACKS);
-    bool clean = g_frameCleanCheck && g_frameCleanCheck();
-    for (int i = 0; i < g_frameCbCount; i++)
-        if (g_frameCbs[i] != g_frameCleanup && (!clean || g_frameCbs[i] == g_frameAlways)) g_frameCbs[i](nullptr);
-    if (g_frameCleanup) g_frameCleanup(nullptr);
+    auto snap = g_frameReg.snapshot();
+    bool clean = snap.cleanCheck && snap.cleanCheck();
+    if (perfActive()) {
+        uint64_t t = perfNow();
+        for (int i = 0; i < snap.count; i++) {
+            NativeCallback cb = g_frameReg.cbs[i];
+            if (cb && cb != snap.cleanupCb && (!clean || cb == snap.alwaysCb)) {
+                cb(nullptr);
+                uint64_t t1 = perfNow();
+                if (t && t1 >= t) perfCbAdd(i, t1 - t);
+                t = t1;
+            }
+        }
+        if (snap.cleanupCb) {
+            snap.cleanupCb(nullptr);
+            uint64_t t1 = perfNow();
+            if (snap.cleanupIdx >= 0 && t && t1 >= t) perfCbAdd(snap.cleanupIdx, t1 - t);
+        }
+    } else {
+        for (int i = 0; i < snap.count; i++) {
+            NativeCallback cb = g_frameReg.cbs[i];
+            if (cb && cb != snap.cleanupCb && (!clean || cb == snap.alwaysCb)) cb(nullptr);
+        }
+        if (snap.cleanupCb) snap.cleanupCb(nullptr);
+    }
 }
-void onEveryFrameCleanup(NativeCallback cb) {
-    g_frameCleanup = cb;
-    onEveryFrame(cb);
+#undef onEveryFrame
+#undef onEveryFrameAlways
+#undef onEveryFrameCleanup
+struct PerfRegCtx {
+    const char* file;
+    const char* expr;
+};
+static void onFrameSlot(int slot, NativeCallback cb, void* ctx) {
+    PerfRegCtx* p = (PerfRegCtx*)ctx;
+    perfCbRegister(slot, (const void*)cb, p->file, p->expr);
 }
-void onEveryFrameAlways(NativeCallback cb, bool (*cleanCheck)()) {
-    g_frameAlways = cb;
-    g_frameCleanCheck = cleanCheck;
-    onEveryFrame(cb);
-}
-void onEveryFrame(NativeCallback cb) {
-    // callers register on every level / visit: keep one entry per callback, or it runs N times a frame
-    bool known = false;
-    for (int i = 0; i < g_frameCbCount; i++)
-        if (g_frameCbs[i] == cb) known = true;
-    if (!known && g_frameCbCount < 32) g_frameCbs[g_frameCbCount++] = cb;
-    else if (!known) LOG("per-frame callback DROPPED: all 32 slots in use");
-    if (g_frameDelegate.h || !U.WillRender || !U.addWillRender) return;
+static void registerFrameCb(NativeCallback cb, bool isCleanup, bool isAlways, bool (*cleanCheck)(),
+                            const char* file, const char* expr) {
+    if (!cb) {
+        if (!g_nullFrameCbLogged) {
+            g_nullFrameCbLogged = true;
+            LOG("per-frame callback ignored: null pointer");
+        }
+        return;
+    }
+    PerfRegCtx ctx{file, expr};
+    bool dropped = false;
+    g_frameReg.registerCb(cb, isCleanup, isAlways, cleanCheck, onFrameSlot, &ctx, &dropped);
+    if (dropped) LOG("per-frame callback DROPPED: all %d slots in use", PF_CB_MAX);
+    if (!U.WillRender || !U.addWillRender) return;
+    if (__atomic_exchange_n(&g_frameDelegateInit, 1, __ATOMIC_ACQ_REL) != 0) return;
     Obj* d = makeDelegate(U.WillRender, frameDispatch, nullptr);
-    if (!d) return;
+    if (!d) {
+        __atomic_store_n(&g_frameDelegateInit, 0, __ATOMIC_RELEASE);
+        return;
+    }
     g_frameDelegate.set(d);
     callm<void>(U.addWillRender, d);
     LOG("per-frame callback registered");
 }
+void onEveryFrameCleanupNamed(NativeCallback cb, const char* file, const char* expr) {
+    registerFrameCb(cb, true, false, nullptr, file, expr);
+}
+void onEveryFrameCleanup(NativeCallback cb) { onEveryFrameCleanupNamed(cb, nullptr, nullptr); }
+void onEveryFrameAlwaysNamed(NativeCallback cb, bool (*cleanCheck)(), const char* file, const char* expr) {
+    registerFrameCb(cb, false, true, cleanCheck, file, expr);
+}
+void onEveryFrameAlways(NativeCallback cb, bool (*cleanCheck)()) {
+    onEveryFrameAlwaysNamed(cb, cleanCheck, nullptr, nullptr);
+}
+void onEveryFrameNamed(NativeCallback cb, const char* file, const char* expr) {
+    registerFrameCb(cb, false, false, nullptr, file, expr);
+}
+void onEveryFrame(NativeCallback cb) { onEveryFrameNamed(cb, nullptr, nullptr); }
 
 int frameCount() { return U.frameCount ? callm<int>(U.frameCount) : 0; }
+
+// Our frame callbacks run inside Canvas.willRenderCanvases; when the UI's own rebuild (CanvasUpdateRegistry) ran first
+// in that frame, a size we change moves the transforms at once but the meshes only next frame (iPhone log 1.7.2P: a
+// folding section's 9-sliced frame drew one frame stale, its top ~40 px off). This rebuilds layout + meshes now.
+// Re-entry is harmless: frameDispatch runs once per frame.
+void canvasForceUpdate() {
+    static const MethodInfo* m = U.Canvas ? findMethod(U.Canvas, "ForceUpdateCanvases", 0) : nullptr;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG("ui: Canvas.ForceUpdateCanvases %s", m ? "found" : "missing");
+    }
+    if (m) callm<void>(m);
+}
 float timeSinceLevelLoad() { return U.levelTime ? callm<float>(U.levelTime) : 0; }
 float unscaledDt() { return U.unscaledDt ? callm<float>(U.unscaledDt) : 1.f / 60; }
 int prefGetInt(const char* k, int d) { return callm<int>(U.prefGet, str(k), d); }
+bool prefTryGetInt(const char* k, int* out) {
+    if (U.prefHasKey) {
+        if (!callm<bool>(U.prefHasKey, str(k))) return false;
+        *out = prefGetInt(k, 0);
+        return true;
+    }
+    // Fallback if PlayerPrefs.HasKey is stripped: two distinct sentinels detect existence for every int value.
+    const int kS1 = 0x7F13579B, kS2 = -0x7F2468AC;
+    int a = prefGetInt(k, kS1);
+    if (a != kS1) {
+        *out = a;
+        return true;
+    }
+    int b = prefGetInt(k, kS2);
+    if (b != kS2) {
+        *out = b;
+        return true;
+    }
+    return false;
+}
 void prefSetInt(const char* k, int v) { callm<void>(U.prefSet, str(k), v); }
 int prefGetString(const char* k, char* out, int cap) {
     out[0] = 0;

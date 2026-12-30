@@ -18,6 +18,7 @@
 // Seek / speed / pause run on the practice machinery (practice.cpp: reseed, seekAudio, pitch); after a seek the
 // score is set from the record (counts of the notes before that time; ScoreControl.Update makes the score from them).
 #include "practice.h"
+#include "replay_score.h"
 
 using namespace il2cpp;
 using namespace unity;
@@ -27,9 +28,9 @@ static struct {
     int numPC, numLists[4], ctlNote[4];
     Il2CppClass* ctlClass[4];
     int pcNow, pcJc, pcScore, pcPlaying, pcAas;
-    int jcSorted;
-    int noteTime, noteJudged, noteFlick, noteType;
-    int dragJudged, holdJudged, holdSafe, holdMissed, holdOver;
+    int jcSorted, jcNum;
+    int noteTime, noteHold, noteJudged, noteFlick, noteType;
+    int dragJudged, holdIsJudged, holdJudged, holdSafe, holdMissed, holdOver, holdPerfect, holdJudgeTime;
     int scInts[8];  // _combo maxcombo perfect good bad miss early late
     int scFlags[2];  // isAllPerfect isFullCombo
     int aasKey;
@@ -37,31 +38,54 @@ static struct {
     int listItems = -1, listSize = -1;
 } X;
 
-enum { G_CRIT, G_PERFECT, G_GOOD, G_BAD, G_MISS };
+enum { G_CRIT = RG_CRIT, G_PERFECT = RG_PERFECT, G_GOOD = RG_GOOD, G_BAD = RG_BAD, G_MISS = RG_MISS };
 
 // ---- one recorded play ----
 struct Play {
     int n = 0, cap = 0;
-    float *time = nullptr, *off = nullptr, *brk = nullptr;
+    float *time = nullptr, *off = nullptr, *brk = nullptr, *jtime = nullptr, *holdLen = nullptr;
     uint8_t *grade = nullptr, *hit = nullptr, *type = nullptr;
+    float win[4] = {0.04f, 0.08f, 0.16f, 0.22f};
     uint32_t sum = 0;
     char key[128] = {0};
+    bool course = false;  // played with 课题模式判定 (course.cpp): its replay is judged that way too
     bool alloc(int k) {
         if (k > cap) {
-            free(time), free(off), free(brk), free(grade), free(hit), free(type);
+            free(time), free(off), free(brk), free(jtime), free(holdLen), free(grade), free(hit), free(type);
             time = (float*)malloc(sizeof(float) * k);
             off = (float*)malloc(sizeof(float) * k);
             brk = (float*)malloc(sizeof(float) * k);
+            jtime = (float*)malloc(sizeof(float) * k);
+            holdLen = (float*)malloc(sizeof(float) * k);
             grade = (uint8_t*)malloc(k);
             hit = (uint8_t*)malloc(k);
             type = (uint8_t*)malloc(k);
-            cap = time && off && brk && grade && hit && type ? k : 0;
-            if (!cap) return false;
+            cap = time && off && brk && jtime && holdLen && grade && hit && type ? k : 0;
+            if (!cap) {
+                free(time), free(off), free(brk), free(jtime), free(holdLen), free(grade), free(hit), free(type);
+                time = off = brk = jtime = holdLen = nullptr;
+                grade = hit = type = nullptr;
+                return false;
+            }
         }
         n = k;
         return true;
     }
 };
+static ReplayPlayView playView(const Play& p) {
+    ReplayPlayView v;
+    v.n = p.n;
+    v.time = p.time;
+    v.off = p.off;
+    v.brk = p.brk;
+    v.jtime = p.jtime;
+    v.holdLen = p.holdLen;
+    v.grade = p.grade;
+    v.hit = p.hit;
+    v.type = p.type;
+    for (int i = 0; i < 4; i++) v.win[i] = p.win[i];
+    return v;
+}
 static Play g_pa, g_pb;
 static Play* g_cur = &g_pa;   // being recorded
 static Play* g_last = &g_pb;  // the last finished play (what a replay plays)
@@ -133,19 +157,26 @@ static bool g_mismatch = false;  // the replay's chart is not the recorded one
 static bool g_fresh = false;     // a play was just kept (its result screen shows the button)
 static Handle g_pcH;
 static float g_prevNow = -1e9f, g_dt = 1.f / 60;
+static float g_maxOff = 0, g_timeSlack = 0;  // replay bounds from setup(): max early offset and max |noteTime - r.time|
 static int g_dragCaught = 0;  // diagnostics: drags whose hit was seen only after the update (recording)
 static int g_driven = 0, g_drivenK[4];  // diagnostics: hits handed to the game in this replay (per list)
+static int g_nudged = 0;  // diagnostics: offsets moved into their grade's band in this replay (gradedOffset)
 
 bool replayLevelActive() { return g_level; }
+// the play this replay level replays was a course mode run (course.cpp follows it instead of the 普通 | 课题 switch)
+bool replayPlayCourse() { return g_level && g_lastOk && g_last->course; }
 
 bool replayLevelBegin() {
-    g_level = (g_pending || g_sticky) && g_lastOk && X.ok;
+    g_level = (g_pending || g_sticky) && g_lastOk && X.ok && sandboxReady();
     g_pending = false;
     g_sticky = g_level;
     g_recording = false;
     g_ready = false;
     g_mismatch = false;
+    g_maxOff = 0;
+    g_timeSlack = 0;
     g_driven = 0;
+    g_nudged = 0;
     for (int& d : g_drivenK) d = 0;
     return g_level;
 }
@@ -194,6 +225,8 @@ static bool setup(Obj* pc) {
             g_cur->time[i] = e[i] ? fld<float>(e[i], X.noteTime) : 0;
             g_cur->off[i] = 0;
             g_cur->brk[i] = -1;
+            g_cur->jtime[i] = -1e9f;
+            g_cur->holdLen[i] = e[i] && X.noteHold >= 0 ? fld<float>(e[i], X.noteHold) : 0;
             g_cur->grade[i] = G_MISS;
             g_cur->hit[i] = 0;
             g_cur->type[i] = (uint8_t)(e[i] && X.noteType >= 0 ? fld<int>(e[i], X.noteType) : 0);
@@ -204,9 +237,28 @@ static bool setup(Obj* pc) {
         Obj* aas = fld<Obj*>(pc, X.pcAas);
         if (alive(aas) && X.aasKey >= 0) utf8(fld<Il2CppString*>(aas, X.aasKey), g_cur->key, sizeof g_cur->key);
         critWindows(&classifyWin[0], &classifyWin[1], &classifyWin[2], &classifyWin[3]);
-        LOG("replay: recording this play (%d notes, %s)", n, g_cur->key);
+        for (int i = 0; i < 4; i++) g_cur->win[i] = classifyWin[i];
+        g_cur->course = courseLevelActive();
+        LOG("replay: recording this play (%d notes, %s%s)", n, g_cur->key, g_cur->course ? ", course mode" : "");
     } else {
         g_mismatch = n != g_last->n || sum != g_last->sum;
+        g_maxOff = 0;
+        g_timeSlack = 0;
+        if (!g_mismatch) {
+            Play& r = *g_last;
+            for (int i = 0; i < n; i++) {
+                float nt = e[i] ? fld<float>(e[i], X.noteTime) : 0;
+                float diff = nt - r.time[i];
+                if (diff < 0) diff = -diff;
+                if (!(diff >= 0)) g_timeSlack = 1e30f;
+                else if (diff > g_timeSlack) g_timeSlack = diff;
+                if (r.hit[i]) {
+                    float o = r.off[i];
+                    if (!(o <= 1e30f)) g_maxOff = 1e30f;
+                    else if (o > g_maxOff) g_maxOff = o;
+                }
+            }
+        }
         LOG("replay: chart %d notes, record %d notes -> %s", n, g_last->n,
             g_mismatch ? "NOT the recorded chart, nothing is replayed" : "same chart");
     }
@@ -223,11 +275,14 @@ void replayHit(Obj* ctl, float offset) {
     if (kind < 0) return;
     int i = mapGet(noteOf(ctl, kind));
     if (i < 0 || g_cur->hit[i]) return;
-    g_cur->hit[i] = 1;
-    g_cur->off[i] = offset;
+    // the windows the game judges this very update with (course mode moves them with the frame time)
+    critWindows(&classifyWin[0], &classifyWin[1], &classifyWin[2], &classifyWin[3]);
     int g = classify(offset);
     if (kind == 2 && g == G_BAD) return;  // HoldControl.Judge ignores heads at >= goodRange (they become Miss)
+    g_cur->hit[i] = 1;
+    g_cur->off[i] = offset;
     g_cur->grade[i] = (uint8_t)g;
+    if (kind == 0) g_cur->jtime[i] = g_cur->time[i] - offset;  // tap takes effect at actual hit time
 }
 
 // notes whose realTime this update moved (put back after it)
@@ -259,44 +314,101 @@ static void shift(Obj* note, float t) {
 
 static float g_scrubT = -1;  // the seek bar's time while a finger drags it (-1: not dragging)
 
+// The offset handed to the game for a recorded tap / hold head: the recorded one, moved just inside the band of the
+// recorded grade when the windows of this update would judge it otherwise. The game judges |offset| against the
+// windows of the moment (course mode: 40 / 90 / 140 ms + half the average frame time, which differs between the play
+// and its replay; 1.6.4 replays of course plays came out all Perfect).
+static float g_liveWin[4];
+static float gradedOffset(const Play& r, int i) {
+    float off = r.off[i], t = off < 0 ? -off : off, s = off < 0 ? -1.f : 1.f;
+    const float c = g_liveWin[0], p = g_liveWin[1], g = g_liveWin[2], b = g_liveWin[3], m = 0.0005f;
+    float lo = 0, hi = 1e9f;  // the grade's band: lo <= t < hi
+    switch (r.grade[i]) {
+        case G_CRIT: hi = c; break;
+        case G_PERFECT: lo = c + m, hi = p; break;
+        case G_GOOD: lo = p, hi = g; break;
+        case G_BAD: lo = g, hi = b; break;
+        default: return off;
+    }
+    if (t >= lo && t < hi - m) return off;
+    float u = t < lo ? lo + m : hi - m;
+    if (u < lo) u = lo;  // (a band narrower than the margin)
+    if (g_nudged++ < 4)
+        LOG("replay: note %d recorded %+.1f ms (grade %d), handed over as %+.1f ms (windows %.1f / %.1f / %.1f / %.1f)",
+            i, off * 1000, r.grade[i], s * u * 1000, c * 1000, p * 1000, g * 1000, b * 1000);
+    return s * u;
+}
+
 static void drive(Obj* num, float now) {
     Play& r = *g_last;
     const float lead = g_dt * 0.5f;  // the hit lands in the frame nearest its time
-    for (int k = 0; k < 4; k++) {
-        Obj** e = nullptr;
-        int n = listView(fld<Obj*>(num, X.numLists[k]), &e);
-        for (int j = 0; j < n; j++) {
-            Obj* c = e[j];
-            Obj* note = noteOf(c, k);
-            if (!note) continue;
-            int i = mapGet(note);
-            if (i < 0 || !r.hit[i]) continue;  // a miss: left alone
-            float dt = r.time[i] - now;
-            switch (k) {
-                case 0:  // tap
-                case 2:  // hold head, then the body
-                    if (k == 2 && fld<bool>(c, X.holdJudged)) {
-                        if (r.brk[i] < 0 || now < r.brk[i] - 3 * g_dt) fld<int>(c, X.holdSafe) = 3;
-                        break;
-                    }
-                    if (fld<bool>(note, X.noteJudged) || now < r.time[i] - r.off[i] - lead) break;
-                    fld<bool>(note, X.noteJudged) = true;
-                    shift(note, now + r.off[i]);  // the game judges realTime - now = the recorded offset
-                    g_driven++, g_drivenK[k]++;
-                    break;
-                case 1:  // drag
-                    if (!fld<bool>(c, X.dragJudged) && dt <= 0.08f && dt >= -0.08f) {
-                        fld<bool>(c, X.dragJudged) = true;
-                        g_driven++, g_drivenK[k]++;
-                    }
-                    break;
-                case 3:  // flick
-                    if (!fld<bool>(note, X.noteFlick) && dt <= 0.08f) {
-                        fld<bool>(note, X.noteFlick) = true;
-                        g_driven++, g_drivenK[k]++;
-                    }
-                    break;
-            }
+    critWindows(&g_liveWin[0], &g_liveWin[1], &g_liveWin[2], &g_liveWin[3]);
+    // Cheap bounds on ChartNote.realTime before mapGet (with rounding slack); NaN / huge bounds fall through to mapGet.
+    const float tapLimit = now + g_maxOff + lead + g_timeSlack + 0.05f;
+    const float dragWin = 0.08f + g_timeSlack + 0.01f;
+    const float flickLimit = now + 0.08f + g_timeSlack + 0.01f;
+
+    Obj** e = nullptr;
+    int n = listView(fld<Obj*>(num, X.numLists[0]), &e);
+    for (int j = 0; j < n; j++) {  // tap
+        if (j + 8 < n && e[j + 8]) __builtin_prefetch((char*)e[j + 8] + X.ctlNote[0]);
+        Obj* note = noteOf(e[j], 0);
+        if (!note || fld<bool>(note, X.noteJudged) || fld<float>(note, X.noteTime) > tapLimit) continue;
+        int i = mapGet(note);
+        if (i < 0 || !r.hit[i] || now < r.time[i] - r.off[i] - lead) continue;
+        fld<bool>(note, X.noteJudged) = true;
+        shift(note, now + gradedOffset(r, i));  // the game judges realTime - now = the recorded offset (its grade)
+        g_driven++, g_drivenK[0]++;
+    }
+
+    n = listView(fld<Obj*>(num, X.numLists[1]), &e);
+    for (int j = 0; j < n; j++) {  // drag
+        if (j + 8 < n && e[j + 8]) __builtin_prefetch((char*)e[j + 8] + X.dragJudged);
+        Obj* c = e[j];
+        if (!c || fld<bool>(c, X.dragJudged)) continue;
+        Obj* note = fld<Obj*>(c, X.ctlNote[1]);
+        if (!note) continue;
+        float d = fld<float>(note, X.noteTime) - now;
+        if (d > dragWin || d < -dragWin) continue;
+        int i = mapGet(note);
+        if (i < 0 || !r.hit[i]) continue;
+        float dt = r.time[i] - now;
+        if (dt <= 0.08f && dt >= -0.08f) {
+            fld<bool>(c, X.dragJudged) = true;
+            g_driven++, g_drivenK[1]++;
+        }
+    }
+
+    n = listView(fld<Obj*>(num, X.numLists[2]), &e);
+    for (int j = 0; j < n; j++) {  // hold head, then the body
+        if (j + 8 < n && e[j + 8]) __builtin_prefetch((char*)e[j + 8] + X.holdJudged);
+        Obj* c = e[j];
+        if (!c) continue;
+        if (fld<bool>(c, X.holdJudged)) {
+            Obj* note = fld<Obj*>(c, X.ctlNote[2]);
+            int i = note ? mapGet(note) : -1;
+            if (i >= 0 && r.hit[i] && (r.brk[i] < 0 || now < r.brk[i] - 3 * g_dt)) fld<int>(c, X.holdSafe) = 3;
+            continue;
+        }
+        Obj* note = fld<Obj*>(c, X.ctlNote[2]);
+        if (!note || fld<bool>(note, X.noteJudged) || fld<float>(note, X.noteTime) > tapLimit) continue;
+        int i = mapGet(note);
+        if (i < 0 || !r.hit[i] || now < r.time[i] - r.off[i] - lead) continue;
+        fld<bool>(note, X.noteJudged) = true;
+        shift(note, now + gradedOffset(r, i));  // the game judges realTime - now = the recorded offset (its grade)
+        g_driven++, g_drivenK[2]++;
+    }
+
+    n = listView(fld<Obj*>(num, X.numLists[3]), &e);
+    for (int j = 0; j < n; j++) {  // flick
+        if (j + 8 < n && e[j + 8]) __builtin_prefetch((char*)e[j + 8] + X.ctlNote[3]);
+        Obj* note = noteOf(e[j], 3);
+        if (!note || fld<bool>(note, X.noteFlick) || fld<float>(note, X.noteTime) > flickLimit) continue;
+        int i = mapGet(note);
+        if (i < 0 || !r.hit[i]) continue;
+        if (r.time[i] - now <= 0.08f) {
+            fld<bool>(note, X.noteFlick) = true;
+            g_driven++, g_drivenK[3]++;
         }
     }
 }
@@ -305,34 +417,56 @@ static void recordFlags(Obj* num, float now) {
     Play& r = *g_cur;
     g_holdN = 0;
     g_dragN = 0;
-    for (int k = 1; k < 4; k++) {
-        Obj** e = nullptr;
-        int n = listView(fld<Obj*>(num, X.numLists[k]), &e);
-        for (int j = 0; j < n; j++) {
-            Obj* c = e[j];
-            Obj* note = noteOf(c, k);
+
+    Obj** e = nullptr;
+    int n = listView(fld<Obj*>(num, X.numLists[1]), &e);
+    for (int j = 0; j < n; j++) {  // drag: flag set (any time), or within +-0.15 s to re-check after update
+        if (j + 8 < n && e[j + 8]) __builtin_prefetch((char*)e[j + 8] + X.dragJudged);
+        Obj* c = e[j];
+        if (!c) continue;
+        if (fld<bool>(c, X.dragJudged)) {
+            Obj* note = fld<Obj*>(c, X.ctlNote[1]);
             int i = note ? mapGet(note) : -1;
-            if (i < 0) continue;
-            if (k == 2) {  // holds held right now: watched for a break in this update
-                if (g_holdN < kHoldMax && fld<bool>(c, X.holdJudged) && !fld<bool>(c, X.holdMissed) &&
-                    !fld<bool>(c, X.holdOver)) {
-                    g_holds[g_holdN] = c;
-                    g_holdIdx[g_holdN++] = i;
-                }
-                continue;
-            }
-            bool on = k == 1 ? fld<bool>(c, X.dragJudged) : fld<bool>(note, X.noteFlick);
-            if (on && !r.hit[i]) {
+            if (i >= 0 && !r.hit[i]) {
                 r.hit[i] = 1;
                 r.grade[i] = G_CRIT;  // drags / flicks: always Perfect (counted as Critical)
+                r.jtime[i] = r.time[i];
             }
-            if (k == 1 && !on && !r.hit[i] && g_dragN < kDragMax) {
-                float d = fld<float>(note, X.noteTime) - now;
-                if (d <= 0.15f && d >= -0.15f) {
-                    g_dragCtl[g_dragN] = c;
-                    g_dragIdx[g_dragN++] = i;
-                }
-            }
+            continue;
+        }
+        if (g_dragN >= kDragMax) continue;
+        Obj* note = fld<Obj*>(c, X.ctlNote[1]);
+        if (!note) continue;
+        float d = fld<float>(note, X.noteTime) - now;
+        if (!(d <= 0.15f && d >= -0.15f)) continue;
+        int i = mapGet(note);
+        if (i < 0 || r.hit[i]) continue;
+        g_dragCtl[g_dragN] = c;
+        g_dragIdx[g_dragN++] = i;
+    }
+
+    n = listView(fld<Obj*>(num, X.numLists[2]), &e);
+    for (int j = 0; j < n && g_holdN < kHoldMax; j++) {  // holds held right now: watched for a break in this update
+        if (j + 8 < n && e[j + 8]) __builtin_prefetch((char*)e[j + 8] + X.holdJudged);
+        Obj* c = e[j];
+        if (!c || !fld<bool>(c, X.holdJudged) || fld<bool>(c, X.holdMissed) || fld<bool>(c, X.holdOver)) continue;
+        Obj* note = fld<Obj*>(c, X.ctlNote[2]);
+        int i = note ? mapGet(note) : -1;
+        if (i < 0) continue;
+        g_holds[g_holdN] = c;
+        g_holdIdx[g_holdN++] = i;
+    }
+
+    n = listView(fld<Obj*>(num, X.numLists[3]), &e);
+    for (int j = 0; j < n; j++) {  // flick: flag set (any time)
+        if (j + 8 < n && e[j + 8]) __builtin_prefetch((char*)e[j + 8] + X.ctlNote[3]);
+        Obj* note = noteOf(e[j], 3);
+        if (!note || !fld<bool>(note, X.noteFlick)) continue;
+        int i = mapGet(note);
+        if (i >= 0 && !r.hit[i]) {
+            r.hit[i] = 1;
+            r.grade[i] = G_CRIT;  // drags / flicks: always Perfect (counted as Critical)
+            r.jtime[i] = r.time[i];
         }
     }
 }
@@ -370,6 +504,7 @@ void replayAfterNotes(Obj* num) {
             if (g_cur->hit[i] || !fld<bool>(g_dragCtl[j], X.dragJudged)) continue;
             g_cur->hit[i] = 1;
             g_cur->grade[i] = G_CRIT;
+            g_cur->jtime[i] = g_cur->time[i];
             g_dragCaught++;
         }
     }
@@ -382,7 +517,10 @@ void replayAfterNotes(Obj* num) {
             int i = g_holdIdx[j];
             if (fld<bool>(g_holds[j], X.holdMissed) && g_cur->brk[i] < 0) {
                 g_cur->brk[i] = now;
+                g_cur->jtime[i] = now;
                 g_cur->grade[i] = G_MISS;
+            } else if (fld<bool>(g_holds[j], X.holdOver) && g_cur->jtime[i] < -1e8f) {
+                g_cur->jtime[i] = now;
             }
         }
     }
@@ -394,6 +532,11 @@ static Handle g_loc, g_btnRoot;
 static void onReplayBtn(void*) {
     Obj* loc = (Obj*)g_loc.get();
     if (!alive(loc) || !g_lastOk || g_pending) return;
+    if (!sandboxReady()) {
+        LOG("replay: start refused: save sandbox unavailable (%s)", sandboxMissingHooks());
+        sandboxRefuseDialog(T("回放", "Replay"));
+        return;
+    }
     g_pending = true;
     LOG("replay: 回放 tapped, the level starts again as a replay");
     if (!invokeSafe(X.locRetry, loc)) {
@@ -427,9 +570,7 @@ static void collectionToLeft(Obj* loc) {
 void replayResultStart(Obj* loc) {
     g_sticky = false;
     g_fresh = false;
-    g_resultLoc.set(loc);
-    collectionToLeft(loc);
-    onEveryFrame(replayFrame);  // (keeps the bar left while this screen is up)
+    g_resultLoc.clear();
     if (g_recording && g_ready && g_cur->n > 0) {
         Play* t = g_last;
         g_last = g_cur;
@@ -463,19 +604,34 @@ void replayResultStart(Obj* loc) {
     }
     g_recording = false;
     g_level = false;
-    if (!g_fresh || !X.locRetry) return;
-    g_loc.set(loc);
-    // a quiet ivory pill, bottom centre
+    if (!g_fresh || !X.locRetry) {
+        PM_ONCE("replay: result screen has no replay button, collectedTip kept in place");
+        return;
+    }
+    // a quiet ivory pill, bottom centre — built before moving collectedTip
     Obj* root = overlayCanvas("PhiMeReplayButton", 31000);
-    g_btnRoot.set(root);
+    if (!root) {
+        PM_ONCE("replay: replay button failed to build, collectedTip kept in place");
+        return;
+    }
     Vec2 pos{0, -canvasH() / 2 + 52};
     Obj* border = image(root, "replayBtn", SPR_ROUND, rgb(0xE8E6DC, 0.95f), Vec2{0.5f, 0.5f}, pos, Vec2{196, 60}, 30, true);
+    if (!border) {
+        destroy(gameObject(root));
+        PM_ONCE("replay: replay button failed to build, collectedTip kept in place");
+        return;
+    }
     Obj* fill = image(rt(border), "fill", SPR_ROUND, rgb(0xFAF9F5, 0.95f), Vec2{0.5f, 0.5f}, Vec2{0, 0}, Vec2{192, 56}, 28);
     image(rt(fill), "dot", SPR_CIRCLE, rgb(0xD97757), Vec2{0.5f, 0.5f}, Vec2{-58, 0}, Vec2{14, 14});
     text(rt(fill), T("回放", "Replay"), 24, rgb(0x141413), MiddleCenter, true, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f},
          Vec2{10, 0}, Vec2{140, 44});
     ensureEventSystem();
     onClick(gameObject(border), border, onReplayBtn, nullptr);
+    g_loc.set(loc);
+    g_btnRoot.set(root);
+    g_resultLoc.set(loc);
+    collectionToLeft(loc);
+    onEveryFrame(replayFrame);  // (keeps the bar left while the replay button is up)
 }
 
 // ---------------- the replay bar ----------------
@@ -511,11 +667,12 @@ static void drawMarks() {
     static int cnt[W][3];
     memset(cnt, 0, sizeof cnt);
     Play& r = *g_last;
+    ReplayPlayView v = playView(r);
     int marks = 0;
     for (int i = 0; i < r.n; i++) {
         int g = r.grade[i];
         if (g < G_GOOD) continue;
-        int x = (int)(r.time[i] / g_prac.songLen * W);
+        int x = (int)(replayEventTime(v, i) / g_prac.songLen * W);
         if (x < 0) x = 0;
         if (x >= W) x = W - 1;
         cnt[x][g - G_GOOD]++;
@@ -646,33 +803,74 @@ static void uiClear() {
     g_speedSel = 2;
 }
 
-// the score as it stood right before chart time t (the notes before t are not made again by a seek)
+int replayNotePending(Obj* chartNote, float t) {
+    if (!g_level || !g_ready || g_mismatch || !chartNote) return -1;
+    int i = mapGet(chartNote);
+    if (i < 0) return -1;
+    return replayNotePendingAt(playView(*g_last), i, t) ? 1 : 0;
+}
+
+// Holds whose head was already accepted before t and whose break/completion is still at/after t:
+// restore their active held state right after reseed so they stay held until their recorded break or end.
+static void restoreOngoingHolds(Obj* pc, float t) {
+    if (g_mismatch || !alive(pc) || X.jcNum < 0) return;
+    Obj* jc = fld<Obj*>(pc, X.pcJc);
+    Obj* num = alive(jc) ? fld<Obj*>(jc, X.jcNum) : nullptr;
+    if (!alive(num)) return;
+    Obj** e = nullptr;
+    int n = listView(fld<Obj*>(num, X.numLists[2]), &e);
+    if (n <= 0) return;
+    Play& r = *g_last;
+    ReplayPlayView v = playView(r);
+    int restored = 0;
+    for (int j = 0; j < n; j++) {
+        Obj* c = e[j];
+        if (!alive(c)) continue;
+        Obj* note = fld<Obj*>(c, X.ctlNote[2]);
+        int i = note ? mapGet(note) : -1;
+        if (i < 0 || !replayHoldOngoingAt(v, i, t)) continue;
+        fld<bool>(note, X.noteJudged) = true;
+        if (X.holdIsJudged >= 0) fld<bool>(c, X.holdIsJudged) = true;
+        fld<bool>(c, X.holdJudged) = true;
+        fld<bool>(c, X.holdMissed) = false;
+        fld<bool>(c, X.holdOver) = false;
+        fld<int>(c, X.holdSafe) = 3;
+        if (X.holdPerfect >= 0) {
+            float a = r.off[i] < 0 ? -r.off[i] : r.off[i];
+            fld<bool>(c, X.holdPerfect) = a < r.win[1];
+        }
+        if (X.holdJudgeTime >= 0) fld<float>(c, X.holdJudgeTime) = r.off[i];
+        restored++;
+    }
+    if (restored > 0) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG("replay: restored %d ongoing hold(s) after seek to %.2f", restored, t);
+        }
+    }
+}
+
+// the score as it stood right before chart time t (ordered by actual judgement-effective time)
 static void scoreAt(Obj* pc, float t) {
     Obj* sc = fld<Obj*>(pc, X.pcScore);
     if (!alive(sc) || g_mismatch) return;
-    Play& r = *g_last;
-    int combo = 0, maxc = 0, cnt[5] = {0, 0, 0, 0, 0}, early = 0, late = 0;
-    for (int i = 0; i < r.n && r.time[i] < t; i++) {
-        int g = r.grade[i];
-        cnt[g]++;
-        if (g <= G_GOOD) {
-            if (++combo > maxc) maxc = combo;
-        } else {
-            combo = 0;
-        }
-        if (g == G_GOOD) (r.off[i] > 0 ? early : late)++;
+    ReplayScoreState st;
+    if (!replayComputeScoreAt(playView(*g_last), t, &st)) {
+        PM_ONCE("replay: scoreAt out of memory");
+        return;
     }
-    int perfect = cnt[G_CRIT] + cnt[G_PERFECT];
-    int v[8] = {combo, maxc, perfect, cnt[G_GOOD], cnt[G_BAD], cnt[G_MISS], early, late};
+    int v[8] = {st.combo, st.maxCombo, st.perfect, st.good, st.bad, st.miss, st.early, st.late};
     for (int i = 0; i < 8; i++)
         if (X.scInts[i] >= 0) fld<int>(sc, X.scInts[i]) = v[i];
-    if (X.scFlags[0] >= 0) fld<bool>(sc, X.scFlags[0]) = cnt[G_GOOD] + cnt[G_BAD] + cnt[G_MISS] == 0;
-    if (X.scFlags[1] >= 0) fld<bool>(sc, X.scFlags[1]) = cnt[G_BAD] + cnt[G_MISS] == 0;
-    critSetCount(cnt[G_CRIT], perfect);
+    if (X.scFlags[0] >= 0) fld<bool>(sc, X.scFlags[0]) = st.isAllPerfect;
+    if (X.scFlags[1] >= 0) fld<bool>(sc, X.scFlags[1]) = st.isFullCombo;
+    critSetCount(st.crit, st.perfect);
 }
 
 static void seekTo(Obj* pc, float t) {
     practiceReplaySeek(t);
+    restoreOngoingHolds(pc, t);
     scoreAt(pc, t);
     g_ended = false;
     LOG("replay: seek to %.2f", t);
@@ -683,8 +881,8 @@ void replayReachedEnd() {
     g_ended = true;
     practiceReplayPlay(false);
     g_target = 1;
-    LOG("replay: the end of the song (%d hits replayed: tap %d drag %d hold %d flick %d)", g_driven, g_drivenK[0],
-        g_drivenK[1], g_drivenK[2], g_drivenK[3]);
+    LOG("replay: the end of the song (%d hits replayed: tap %d drag %d hold %d flick %d; %d offsets moved into their "
+        "grade's band)", g_driven, g_drivenK[0], g_drivenK[1], g_drivenK[2], g_drivenK[3], g_nudged);
 }
 
 static void fmt(char* b, int cap, float t) {
@@ -727,6 +925,7 @@ static void touchTick(Obj* pc, bool playing) {
                 if (playing) practiceReplayPlay(false);
                 g_scrubT = trackFrac(p.x) * g_prac.songLen;
                 practicePreview(g_scrubT);
+                restoreOngoingHolds(pc, g_scrubT);
                 scoreAt(pc, g_scrubT);  // the play's real score at the dragged point, every preview
             }
             continue;
@@ -738,6 +937,7 @@ static void touchTick(Obj* pc, bool playing) {
                 if (s < g_scrubT - 0.01f || s > g_scrubT + 0.01f) {
                     g_scrubT = s;
                     practicePreview(s);
+                    restoreOngoingHolds(pc, s);
                     scoreAt(pc, s);
                 }
             }
@@ -781,7 +981,7 @@ static void replayFrame(void*) {
     lastFrame = f;
     Obj* rl = (Obj*)g_resultLoc.get();
     if (rl) {
-        if (alive(rl)) collectionToLeft(rl);
+        if (alive(rl) && alive((Obj*)g_btnRoot.get())) collectionToLeft(rl);
         else g_resultLoc.clear();
     }
     Obj* pc = (Obj*)g_pcH.get();
@@ -864,15 +1064,20 @@ bool replayInstall() {
     X.pcPlaying = fieldOffset(PC, "isPlaying");
     X.pcAas = fieldOffset(PC, "audioSource");
     X.jcSorted = fieldOffset(JC, "chartNoteSortByTime");
+    X.jcNum = fieldOffset(JC, "noteUpdateManager");
     X.noteTime = fieldOffset(Note, "realTime");
+    X.noteHold = fieldOffset(Note, "holdTime");
     X.noteJudged = fieldOffset(Note, "isJudged");
     X.noteFlick = fieldOffset(Note, "isJudgedForFlick");
     X.noteType = fieldOffset(Note, "type");
     X.dragJudged = X.ctlClass[1] ? fieldOffset(X.ctlClass[1], "isJudged") : -1;
+    X.holdIsJudged = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "isJudged") : -1;
     X.holdJudged = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "judged") : -1;
     X.holdSafe = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "_safeFrame") : -1;
     X.holdMissed = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "missed") : -1;
     X.holdOver = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "judgeOver") : -1;
+    X.holdPerfect = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "isPerfect") : -1;
+    X.holdJudgeTime = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "_judgeTime") : -1;
     static const char* const in[8] = {"_combo", "maxcombo", "perfect", "good", "bad", "miss", "early", "late"};
     for (int i = 0; i < 8; i++) X.scInts[i] = fieldOffset(Score, in[i]);
     X.scFlags[0] = fieldOffset(Score, "isAllPerfect");

@@ -351,4 +351,7 @@ bool cloudLogin(void (*onToken)(const char* token, const char* nick)) {
     LOG("cloud: login job %d started", g_id);
     return true;
 }
-void cloudForget() { cmd(0, OP_LOGOUT, nullptr); }
+void cloudForget() {
+    stopJob();
+    cmd(0, OP_LOGOUT, nullptr);
+}

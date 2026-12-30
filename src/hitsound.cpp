@@ -23,7 +23,7 @@ static const int kDelImpl = 0x18, kDelMethod = 0x28, kDelThis = 0x40;
 static struct {
     Il2CppClass* SE;
     FieldInfo* fx;
-    int pcNow, pcPlaying, pcJc, jcSorted, noteType, noteTime, giOffset;
+    int pcNow, pcPlaying, pcOffset, pcJc, jcSorted, noteType, noteTime, giOffset;
     Il2CppClass* GI;
     int listItems = -1, listSize = -1;
     bool ok;
@@ -36,8 +36,11 @@ static Handle g_pc;
 static int g_cursor = 0, g_played = 0;
 static float g_last = -1e9f;
 
+// 冰冰冰模式 (egg.cpp) runs on this machinery in Petrichor: every sound on time, at the main line's pitch
+static bool soundsOn() { return g_cfg.correctSound || eggActive(); }
+
 static void hk_fx(void* self, int index, const MethodInfo* m) {
-    if (g_inLevel && g_cfg.correctSound && !g_ours && index >= 7 && index <= 9 && !courseClean()) return;
+    if (g_inLevel && soundsOn() && !g_ours && index >= 7 && index <= 9 && !courseClean()) return;
     if (g_origFx) g_origFx(self, index, m);
 }
 
@@ -86,7 +89,8 @@ static int listView(Obj* list, Obj*** out) {
 
 // the player's delay setting (seconds), part of the level's offset
 static float userDelay() {
-    FieldInfo* f = H.GI && H.giOffset >= 0 ? il2cpp_class_get_field_from_name(H.GI, "_main") : nullptr;
+    static FieldInfo* f;  // (a lookup by name, every frame before)
+    if (!f && H.GI && H.giOffset >= 0) f = il2cpp_class_get_field_from_name(H.GI, "_main");
     Obj* gi = nullptr;
     if (f) il2cpp_field_static_get_value(f, &gi);
     float d = gi ? fld<float>(gi, H.giOffset) : 0;
@@ -112,11 +116,12 @@ static void hsFrame(void*) {
     if (!alive(pc)) {
         g_pc.clear();
         g_inLevel = false;
+        eggLevelEnd();
         LOG("hitsound: level over, %d on-time sounds", g_played);
         return;
     }
     g_inLevel = true;
-    if (!g_cfg.correctSound) {
+    if (!soundsOn()) {
         g_last = -1e9f;  // switched off mid-level: re-seek when on again
         return;
     }
@@ -126,6 +131,8 @@ static void hsFrame(void*) {
     int n = jc ? listView(fld<Obj*>(jc, H.jcSorted), &notes) - fakeNoteCount() : 0;  // (fakes: at the end)
     if (!d || n <= 0) return;
     float now = fld<float>(pc, H.pcNow) + userDelay();  // music time, in chart seconds
+    float clipOff = H.pcOffset >= 0 ? fld<float>(pc, H.pcOffset) : 0;  // music time = chart time + this
+    eggMusicFrame(pc, now + clipOff);  // 冰冰冰模式: the song is silent under the 1:48 clip
     // the practice section picker is open: dragging its timeline moves the chart preview, follow it silently
     // (a pause needs nothing: the time stands still; the resume replay must keep sounding)
     if (editorIsOpen() || g_prac.st == PR_EDIT) {
@@ -138,12 +145,18 @@ static void hsFrame(void*) {
         seek(notes, n, now);
         return;
     }
+    if (eggCue(g_last + clipOff, now + clipOff)) {  // 冰冰冰模式: the clip in the 1:48 gap
+        play(d, 9);
+        eggCueDone();
+    }
     int burst = 0;
     while (g_cursor < n) {
         Obj* note = notes[g_cursor];
         if (note && fld<float>(note, H.noteTime) > now) break;
         if (note && burst < 6) {  // chords sound together, as in the game; a hitch does not pile up
-            play(d, soundOf(fld<int>(note, H.noteType)));
+            int idx = soundOf(fld<int>(note, H.noteType));
+            eggBeforeSound(idx, fld<float>(note, H.noteTime) + clipOff);
+            play(d, idx);
             burst++;
         }
         g_cursor++;
@@ -173,6 +186,7 @@ bool hitsoundInstall() {
     H.fx = il2cpp_class_get_field_from_name(H.SE, "PlayHitFx");
     H.pcNow = fieldOffset(PC, "nowTime");
     H.pcPlaying = fieldOffset(PC, "isPlaying");
+    H.pcOffset = fieldOffset(PC, "_offset");  // clip time = chart time + this (egg: the music time of a note)
     H.pcJc = fieldOffset(PC, "judgeControl");
     H.jcSorted = fieldOffset(JC, "chartNoteSortByTime");
     H.noteType = fieldOffset(Note, "type");

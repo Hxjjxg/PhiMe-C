@@ -9,6 +9,7 @@
 // HTTP is NSURLSession through the Objective-C runtime, everything looked up with dlsym (no new link stubs): one
 // request at a time, its completion handler a hand-made global block.
 #include "mod.h"
+#include "core_sync.h"
 
 #if defined(__APPLE__)
 char* qrEncode(const char* text);  // qr.cpp
@@ -68,20 +69,15 @@ id nsstr(const char* s) { return msg<id>(cls("NSString"), "stringWithUTF8String:
 const char* cstr(id s) { return s ? msg<const char*>(s, "UTF8String") : nullptr; }
 
 // ---------------- HTTP ----------------
-struct Resp {
-    int code;  // HTTP status, -1 = no answer (err says why)
-    char* body;
-    int len;
-    char err[200];
-};
-void respFree(Resp& r) {
-    free(r.body);
-    r.body = nullptr;
-}
-Resp* volatile g_out = nullptr;
-volatile int g_done = 0;
-Resp g_late;  // a late answer after we gave up lands here
+using Resp = PmHttpResp;
+void respFree(Resp& r) { pmHttpRespFree(r); }
+
+static constexpr int kHttpSlots = 16;
+PmHttpPool<kHttpSlots> g_httpPool;
 int g_httpLock = 0;
+bool g_lateCbLogged = false;
+bool g_abandonLogged = false;
+bool g_slotsBusyLogged = false;
 
 // the completion handler: void (^)(NSData*, NSURLResponse*, NSError*)
 struct BlockDesc {
@@ -93,33 +89,55 @@ struct Block {
     void (*invoke)(Block*, id, id, id);
     BlockDesc* desc;
 };
-void onHttpDone(Block*, id data, id resp, id error) {
-    Resp* r = g_out;
+struct HttpBlockSlot {
+    Block block;  // must be first: NSURLSession passes &block into onHttpDone
+    int index;
+};
+static_assert(__builtin_offsetof(HttpBlockSlot, block) == 0, "Block must be at offset 0");
+
+void onHttpDone(Block* blk, id data, id resp, id error) {
+    HttpBlockSlot* bs = (HttpBlockSlot*)blk;
+    Resp tmp = {};
     if (data) {
         const void* b = msg<const void*>(data, "bytes");
         unsigned long n = msg<unsigned long>(data, "length");
-        r->body = (char*)malloc(n + 1);
-        if (r->body) {
-            if (n) memcpy(r->body, b, n);
-            r->body[n] = 0;
-            r->len = (int)n;
+        tmp.body = (char*)malloc(n + 1);
+        if (tmp.body) {
+            if (n) memcpy(tmp.body, b, n);
+            tmp.body[n] = 0;
+            tmp.len = (int)n;
         }
     }
-    if (resp && msg<bool>(resp, "respondsToSelector:", O.sel("statusCode"))) r->code = (int)msg<long>(resp, "statusCode");
+    if (resp && msg<bool>(resp, "respondsToSelector:", O.sel("statusCode")))
+        tmp.code = (int)msg<long>(resp, "statusCode");
     if (error) {
         const char* d = cstr(msg<id>(error, "localizedDescription"));
-        snprintf(r->err, sizeof r->err, "%s", d ? d : "network error");
-        if (!r->code) r->code = -1;
+        snprintf(tmp.err, sizeof tmp.err, "%s", d ? d : "network error");
+        if (!tmp.code) tmp.code = -1;
     }
-    __atomic_store_n(&g_done, 1, __ATOMIC_RELEASE);
+    uint64_t droppedGen = 0;
+    if (!g_httpPool.completeFromCallback(bs->index, tmp, &droppedGen) && droppedGen) {
+        if (!g_lateCbLogged) {
+            g_lateCbLogged = true;
+            LOG("cloud(iOS): dropped late HTTP callback after timeout (req #%lu)", (unsigned long)droppedGen);
+        }
+    }
 }
 BlockDesc g_desc = {0, sizeof(Block)};
-Block g_block = {nullptr, 1 << 28 /* BLOCK_IS_GLOBAL */, 0, onHttpDone, &g_desc};
+HttpBlockSlot g_blocks[kHttpSlots];
+bool g_blocksInit = false;
 
 // headers: name, value pairs, null-terminated
 Resp http(const char* method, const char* url, const char* const* headers, const char* body) {
     Resp r = {};
     while (__atomic_exchange_n(&g_httpLock, 1, __ATOMIC_ACQUIRE)) usleep(1000);
+    if (!g_blocksInit) {
+        for (int i = 0; i < kHttpSlots; i++) {
+            g_blocks[i].block = {O.globalBlock, 1 << 28 /* BLOCK_IS_GLOBAL */, 0, onHttpDone, &g_desc};
+            g_blocks[i].index = i;
+        }
+        g_blocksInit = true;
+    }
     void* pool = O.poolPush();
     id u = msg<id>(cls("NSURL"), "URLWithString:", nsstr(url));
     if (!u) {
@@ -135,23 +153,45 @@ Resp http(const char* method, const char* url, const char* const* headers, const
             id d = msg<id>(cls("NSData"), "dataWithBytes:length:", (const void*)body, (unsigned long)strlen(body));
             msg<void>(req, "setHTTPBody:", d);
         }
-        g_block.isa = O.globalBlock;
-        g_out = &r;
-        __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
-        id session = msg<id>(cls("NSURLSession"), "sharedSession");
-        id task = msg<id>(session, "dataTaskWithRequest:completionHandler:", req, (void*)&g_block);
-        msg<void>(task, "resume");
-        int waited = 0;
-        while (!__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) && waited < 25000) {
-            usleep(10000);
-            waited += 10;
-        }
-        if (!__atomic_load_n(&g_done, __ATOMIC_ACQUIRE)) {
-            msg<void>(task, "cancel");
-            for (int i = 0; i < 300 && !__atomic_load_n(&g_done, __ATOMIC_ACQUIRE); i++) usleep(10000);
-            if (!__atomic_load_n(&g_done, __ATOMIC_ACQUIRE)) g_out = &g_late;  // never write into our stack later
+        uint64_t gen = 0;
+        int slot = g_httpPool.acquire(&gen);
+        if (slot < 0) {
+            if (!g_slotsBusyLogged) {
+                g_slotsBusyLogged = true;
+                LOG("cloud(iOS): all %d HTTP slots occupied by timed-out callbacks", kHttpSlots);
+            }
             r.code = -1;
-            snprintf(r.err, sizeof r.err, "timed out");
+            snprintf(r.err, sizeof r.err, "network busy");
+        } else {
+            id session = msg<id>(cls("NSURLSession"), "sharedSession");
+            id task = msg<id>(session, "dataTaskWithRequest:completionHandler:", req, (void*)&g_blocks[slot].block);
+            if (!task) {
+                g_httpPool.cancelUnused(slot, gen);
+                r.code = -1;
+                snprintf(r.err, sizeof r.err, "request failed");
+            } else {
+                msg<void>(task, "resume");
+                int waited = 0;
+                while (g_httpPool.isInFlight(slot) && waited < 25000) {
+                    usleep(10000);
+                    waited += 10;
+                }
+                bool timedOut = g_httpPool.isInFlight(slot);
+                if (timedOut) {
+                    msg<void>(task, "cancel");
+                    for (int i = 0; i < 300 && g_httpPool.isInFlight(slot); i++) usleep(10000);
+                }
+                bool abandoned = false;
+                if (!g_httpPool.finishWait(slot, gen, timedOut, &r, &abandoned)) {
+                    r.code = -1;
+                    snprintf(r.err, sizeof r.err, "timed out");
+                    if (abandoned && !g_abandonLogged) {
+                        g_abandonLogged = true;
+                        LOG("cloud(iOS): HTTP request #%lu abandoned after timeout (slot %d isolated)",
+                            (unsigned long)gen, slot);
+                    }
+                }
+            }
         }
     }
     O.poolPop(pool);
@@ -308,6 +348,11 @@ void deviceId(char* out) {  // 32 hex digits, made once
 
 // ---------------- the login job ----------------
 volatile int g_current = 0;  // the running job; anything else = cancelled
+int g_tokLock = 0;           // serialises g_current changes with PhiMeCloud.txt read/write/unlink
+void tokLock() {
+    while (__atomic_exchange_n(&g_tokLock, 1, __ATOMIC_ACQUIRE)) usleep(50);
+}
+void tokUnlock() { __atomic_store_n(&g_tokLock, 0, __ATOMIC_RELEASE); }
 
 struct Fail {
     char why[400];
@@ -545,14 +590,23 @@ void* job(void* arg) {
     f.why[0] = 0;
     char token[128] = "", nick[160] = "";
     bool ok = false;
-    if (readText("PhiMeCloud.txt", token, sizeof token) && strlen(token) >= 20) {
+    bool haveSaved = false;
+    tokLock();
+    if (__atomic_load_n(&g_current, __ATOMIC_ACQUIRE) == id)
+        haveSaved = readText("PhiMeCloud.txt", token, sizeof token) && strlen(token) >= 20;
+    tokUnlock();
+    if (haveSaved) {
         progress(id, T("正在连接云端…", "Connecting…"));
         int m = me(token, nick, sizeof nick, f);
         if (m == 1) ok = true;
         else if (m == 0) {
-            char p[512];
-            storePath(p, sizeof p, "PhiMeCloud.txt");
-            unlink(p);  // expired: log in again
+            tokLock();
+            if (__atomic_load_n(&g_current, __ATOMIC_ACQUIRE) == id) {
+                char p[512];
+                storePath(p, sizeof p, "PhiMeCloud.txt");
+                unlink(p);  // expired: log in again
+            }
+            tokUnlock();
             token[0] = 0;
             LOG("cloud(iOS): the saved login has expired, a new scan is needed");
         }
@@ -566,15 +620,26 @@ void* job(void* arg) {
             else if (m == 0) snprintf(f.why, sizeof f.why, "%s", T("登录成功了，但云端不认这个账号的凭证。", "Logged in, but the save server does not accept this account's token."));
         }
     }
-    if (ok) writeText("PhiMeCloud.txt", token);
-    if (!alive(id)) {
+    bool committed = false;
+    if (ok) {
+        tokLock();
+        if (__atomic_load_n(&g_current, __ATOMIC_ACQUIRE) == id) {
+            writeText("PhiMeCloud.txt", token);
+            committed = true;
+        }
+        tokUnlock();
+        if (!committed) LOG("cloud(iOS): job %d invalidated before saving token, discarded", id);
+    }
+    if (!alive(id) || (ok && !committed)) {
         cloudPush(id, EV_CANCELLED, nullptr, nullptr);
     } else if (ok) {
         cloudPush(id, EV_TOKEN, token, nick);
     } else {
         cloudPush(id, EV_FAIL, nullptr, f.why[0] ? f.why : T("登录失败了。", "The login failed."));
     }
-    __atomic_compare_exchange_n(&g_current, &id, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    tokLock();
+    if (__atomic_load_n(&g_current, __ATOMIC_ACQUIRE) == id) __atomic_store_n(&g_current, 0, __ATOMIC_RELEASE);
+    tokUnlock();
     return nullptr;
 }
 
@@ -582,20 +647,31 @@ void* job(void* arg) {
 
 bool iosCloudStart(int id) {
     if (!objcReady()) return false;
+    tokLock();
     __atomic_store_n(&g_current, id, __ATOMIC_RELEASE);
+    tokUnlock();
     void* th = nullptr;
     if (pthread_create(&th, nullptr, job, (void*)(intptr_t)id) != 0) {
-        __atomic_store_n(&g_current, 0, __ATOMIC_RELEASE);
+        tokLock();
+        if (__atomic_load_n(&g_current, __ATOMIC_ACQUIRE) == id) __atomic_store_n(&g_current, 0, __ATOMIC_RELEASE);
+        tokUnlock();
         return false;
     }
     pthread_detach(th);
     return true;
 }
-void iosCloudCancel() { __atomic_store_n(&g_current, 0, __ATOMIC_RELEASE); }
+void iosCloudCancel() {
+    tokLock();
+    __atomic_store_n(&g_current, 0, __ATOMIC_RELEASE);
+    tokUnlock();
+}
 void iosCloudForget() {
+    tokLock();
+    __atomic_store_n(&g_current, 0, __ATOMIC_RELEASE);
     char p[512];
     storePath(p, sizeof p, "PhiMeCloud.txt");
     unlink(p);
+    tokUnlock();
     LOG("cloud(iOS): saved login forgotten");
 }
 // the app's bundle ID ("" if unknown)

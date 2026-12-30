@@ -39,6 +39,11 @@ try {
       $plistText = $plistText.Substring(0, $i) + "  <key>$k</key>`n  <true/>`n" + $plistText.Substring($i)
     }
   }
+  # B30 一览图 -> 相册 (UIImageWriteToSavedPhotosAlbum): iOS kills an app that asks without this key
+  if ($plistText -notmatch "<key>NSPhotoLibraryAddUsageDescription</key>") {
+    $i = $plistText.LastIndexOf("</dict>")
+    $plistText = $plistText.Substring(0, $i) + "  <key>NSPhotoLibraryAddUsageDescription</key>`n  <string>PhiMe saves your B30 overview image to Photos.</string>`n" + $plistText.Substring($i)
+  }
   $exeEntry = $z.GetEntry("$app$exeName")
   if (-not $exeEntry) { throw "executable $app$exeName not in the ipa" }
   $tmp = Join-Path $env:TEMP "phime_ipa_$PID"

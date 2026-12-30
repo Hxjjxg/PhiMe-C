@@ -21,6 +21,7 @@ int pthread_detach(void* thread);
 int usleep(unsigned int usec);
 void* malloc(size_t n);
 void* calloc(size_t n, size_t sz);
+void* realloc(void* p, size_t n);
 void free(void* p);
 void* memcpy(void* d, const void* s, size_t n);
 void* memset(void* d, int c, size_t n);
@@ -36,6 +37,7 @@ ssize_t read(int fd, void* buf, size_t n);
 ssize_t pread(int fd, void* buf, size_t n, long offset);  // 64-bit off_t on arm64 iOS / Android
 long lseek(int fd, long offset, int whence);
 int mkdir(const char* path, unsigned int mode);
+int rmdir(const char* path);
 int close(int fd);
 int rename(const char* from, const char* to);
 void _exit(int status) __attribute__((noreturn));
@@ -43,10 +45,21 @@ int unlink(const char* path);
 long time(long* t);
 #if defined(__APPLE__)
 void syslog(int pri, const char* fmt, ...);
+int* __error(void);
 #else
 int __android_log_print(int prio, const char* tag, const char* fmt, ...);
+int* __errno(void);
 #endif
 }
+
+static inline int pm_errno() {
+#if defined(__APPLE__)
+    return *__error();
+#else
+    return *__errno();
+#endif
+}
+static constexpr int PM_ENOENT = 2;
 
 #if defined(__APPLE__)
 #define PM_RTLD_DEFAULT ((void*)-2)

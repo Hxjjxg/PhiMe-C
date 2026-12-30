@@ -15,17 +15,21 @@
 // The switch's touch area lives on our own overlay canvas over the switch's screen rect: the result canvas'
 // raycasts land below what it draws.
 #include "mod.h"
+#include "record_lookup.h"
 
 using namespace il2cpp;
 using namespace unity;
 
+__attribute__((weak)) bool customBestRecord(const char*, const char*, int*, float*) { return false; }
+
 static struct {
     Il2CppClass* GI;
+    FieldInfo* giMain;
     const MethodInfo *getRec, *lriScore, *lriPct, *overflow, *vOverflow, *align;
     int giLsi, lsiId, lsiLv, recS, recA;
     int locLri, locBest, locScore, locPct, locRatings;
     Il2CppClass* Text;
-    bool ok;
+    bool ok, recOk;
 } K;
 
 static Handle g_loc, g_toggle, g_toggleGroup, g_thumb, g_segLabel[2], g_hitRoot, g_hit;
@@ -77,45 +81,124 @@ static float easeInOut(float u) {
 }
 static float lerp(float a, float b, float e) { return a + (b - a) * e; }
 
+// ---------------- shared best-record lookup & pre-play snapshot ----------------
+static RecordSnapshot g_snap;
+
+struct GameLookupCtx {
+    Obj* gi;
+    Il2CppString* idObj;
+    Il2CppString* lvObj;
+};
+
+static bool lookupAf(const char* id, const char* lv, int* s, float* a, void*) {
+    return aprilfoolBestRecord(id, lv, s, a);
+}
+static void lookupCourse(const char* id, const char* lv, int* s, float* a, void*) {
+    bool c = false;
+    courseRecGet(id, lv, s, a, &c);
+}
+static bool lookupCustom(const char* id, const char* lv, int* s, float* a, void*) {
+    return customBestRecord(id, lv, s, a);
+}
+static bool lookupGame(const char* id, const char* lv, int* s, float* a, void* user) {
+    if (!K.recOk) return false;
+    GameLookupCtx* ctx = (GameLookupCtx*)user;
+    Obj* gi = ctx ? ctx->gi : nullptr;
+    if (!gi && K.giMain) il2cpp_field_static_get_value(K.giMain, &gi);
+    if (!gi) return false;
+    Il2CppString* idObj = ctx && ctx->idObj ? ctx->idObj : str(id);
+    Il2CppString* lvObj = ctx && ctx->lvObj ? ctx->lvObj : str(lv);
+    if (!idObj || !lvObj) return false;
+    bool okCall = false;
+    void* args[2] = {idObj, lvObj};
+    Obj* rec = invokeObj(K.getRec, gi, args, &okCall);
+    if (!okCall) return false;
+    if (s) *s = rec ? fld<int>(rec, K.recS) : 0;
+    if (a) *a = rec ? fld<float>(rec, K.recA) : 0;
+    return true;
+}
+
+static bool currentSongInfo(char* id, int idCap, char* lv, int lvCap, GameLookupCtx* ctx) {
+    id[0] = 0;
+    lv[0] = 0;
+    if (ctx) *ctx = GameLookupCtx{nullptr, nullptr, nullptr};
+    Obj* gi = nullptr;
+    if (K.giMain) il2cpp_field_static_get_value(K.giMain, &gi);
+    Obj* lsi = gi && K.giLsi >= 0 ? fld<Obj*>(gi, K.giLsi) : nullptr;
+    if (!lsi || K.lsiId < 0 || K.lsiLv < 0) return false;
+    Il2CppString* idObj = fld<Il2CppString*>(lsi, K.lsiId);
+    Il2CppString* lvObj = fld<Il2CppString*>(lsi, K.lsiLv);
+    if (!idObj || !lvObj) return false;
+    if (utf8(idObj, id, idCap) <= 0 || utf8(lvObj, lv, lvCap) <= 0) return false;
+    if (ctx) *ctx = GameLookupCtx{gi, idObj, lvObj};
+    return true;
+}
+
+static LevelBest lookupLive(const char* id, const char* lv, bool courseMode, GameLookupCtx* ctx) {
+    RecordLookupOps ops;
+    ops.aprilfool = lookupAf;
+    ops.course = lookupCourse;
+    ops.custom = lookupCustom;
+    ops.game = lookupGame;
+    ops.user = ctx;
+    return resolveLevelBest(id, lv, courseMode, ops);
+}
+
+void levelBestSnapshot() {
+    g_snap = RecordSnapshot{};
+    char id[160], lv[16];
+    GameLookupCtx ctx;
+    if (!currentSongInfo(id, sizeof id, lv, sizeof lv, &ctx)) return;
+    bool course = courseLevelActive();
+    LevelBest b = lookupLive(id, lv, course, &ctx);
+    recordSnapshotSet(&g_snap, id, lv, course, b);
+    if (b.valid && (b.source == REC_SRC_APRILFOOL || b.source == REC_SRC_CUSTOM)) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG("records: snapshotted %s best for '%s' %s (%07d, %.4f%%)", recordSourceName(b.source), id, lv, b.score,
+                b.acc);
+        }
+    }
+}
+
+bool levelBestGet(const char* songsId, const char* level, bool courseMode, int* score, float* acc, int* source) {
+    LevelBest b;
+    if (recordSnapshotMatches(g_snap, songsId, level, courseMode)) {
+        b = g_snap.best;
+    } else {
+        GameLookupCtx ctx{nullptr, nullptr, nullptr};
+        char curId[160], curLv[16];
+        if (currentSongInfo(curId, sizeof curId, curLv, sizeof curLv, &ctx) &&
+            (strcmp(curId, songsId) != 0 || strcmp(curLv, level) != 0)) {
+            ctx.idObj = nullptr;
+            ctx.lvObj = nullptr;
+        }
+        b = lookupLive(songsId, level, courseMode, &ctx);
+    }
+    if (!b.valid) return false;
+    if (score) *score = b.score;
+    if (acc) *acc = b.acc;
+    if (source) *source = b.source;
+    return true;
+}
+
 // the old record, before the result coroutine updates it
-static void readOld(Obj* loc) {
+static void readOld(Obj* /*loc*/) {
     g_haveOld = false;
     g_oldS = 0;
     g_oldK = 0;
     g_oldA = 0;
-    FieldInfo* f = K.GI ? il2cpp_class_get_field_from_name(K.GI, "_main") : nullptr;
-    Obj* gi = nullptr;
-    if (f) il2cpp_field_static_get_value(f, &gi);
-    Obj* lsi = gi && K.giLsi >= 0 ? fld<Obj*>(gi, K.giLsi) : nullptr;
-    if (!lsi) return;
-    Il2CppString* id = fld<Il2CppString*>(lsi, K.lsiId);
-    Il2CppString* lv = fld<Il2CppString*>(lsi, K.lsiLv);
-    if (!id || !lv) return;
-    if (courseLevelActive()) {
-        char a[160], b[16];
-        utf8(id, a, sizeof a);
-        utf8(lv, b, sizeof b);
-        int s = 0;
-        float acc = 0;
-        bool c = false;
-        courseRecGet(a, b, &s, &acc, &c);  // zeros when there is none
-        g_oldS = s;
-        g_oldA = acc;
-        g_oldK = accK(acc);
-        g_haveOld = true;
-        g_noNewBest = autoplayLevelActive() || g_cfg.practice;  // course.cpp shows no NEW BEST then either
-        return;
-    }
-    bool okCall = false;
-    void* args[2] = {id, lv};
-    Obj* rec = invokeObj(K.getRec, gi, args, &okCall);
-    if (!okCall) return;
-    if (rec) {
-        g_oldS = fld<int>(rec, K.recS);
-        g_oldA = fld<float>(rec, K.recA);
-        g_oldK = accK(g_oldA);
-    }
+    char id[160], lv[16];
+    if (!currentSongInfo(id, sizeof id, lv, sizeof lv, nullptr)) return;
+    int s = 0, src = REC_SRC_NONE;
+    float a = 0;
+    if (!levelBestGet(id, lv, courseLevelActive(), &s, &a, &src)) return;
+    g_oldS = s;
+    g_oldA = a;
+    g_oldK = accK(a);
     g_haveOld = true;
+    if (src != REC_SRC_GAME) g_noNewBest = autoplayLevelActive() || g_cfg.practice || replayLevelActive();
 }
 
 bool resAccOldBest(float* acc) {
@@ -571,6 +654,7 @@ bool resAccInstall() {
     K.overflow = Txt ? findMethod(Txt, "set_horizontalOverflow", 1) : nullptr;
     K.vOverflow = Txt ? findMethod(Txt, "set_verticalOverflow", 1) : nullptr;
     K.align = Txt ? findMethod(Txt, "set_alignment", 1) : nullptr;
+    K.giMain = il2cpp_class_get_field_from_name(K.GI, "_main");
     K.giLsi = fieldOffset(K.GI, "levelStartInfo");
     K.lsiId = fieldOffset(LSI, "songsId");
     K.lsiLv = fieldOffset(LSI, "songsLevel");
@@ -582,8 +666,8 @@ bool resAccInstall() {
     K.locPct = fieldOffset(LOC, "percentText");
     K.locRatings = fieldOffset(LOC, "ratings");
     K.Text = Txt;
-    K.ok = K.getRec && K.lriScore && K.lriPct && K.giLsi >= 0 && K.lsiId >= 0 && K.lsiLv >= 0 && K.recS >= 0 &&
-           K.recA >= 0 && K.locLri >= 0 && K.locScore >= 0 && K.locPct >= 0;
+    K.recOk = K.giMain && K.getRec && K.giLsi >= 0 && K.lsiId >= 0 && K.lsiLv >= 0 && K.recS >= 0 && K.recA >= 0;
+    K.ok = K.recOk && K.lriScore && K.lriPct && K.locLri >= 0 && K.locScore >= 0 && K.locPct >= 0;
     LOG("resacc: result accuracy %s", K.ok ? "on" : "off (fields missing)");
     return K.ok;
 }

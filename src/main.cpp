@@ -123,12 +123,29 @@ static bool newestCopy() {
 }
 
 static void* initThread(void*) {
-    // up to ~2 minutes for the game to boot
+    // up to ~2 minutes for the game to boot. Each stage is logged: a launch that hangs here used to leave no log at
+    // all (the first line came after the wait), not even the mod folder on Android
+    bool api = false, corlib = false, up = false;
     for (int i = 0; i < 1200; i++) {
-        if (il2cpp::resolveApi() && il2cpp::ready()) break;
+        bool a = il2cpp::resolveApi();
+        if (a && !api) {
+            api = true;
+            pm_log("boot: il2cpp API found after %.1f s", i * 0.1);
+        }
+        bool c = a && il2cpp::il2cpp_get_corlib && il2cpp::il2cpp_get_corlib();
+        if (c && !corlib) {
+            corlib = true;
+            pm_log("boot: corlib up after %.1f s", i * 0.1);
+        }
+        if (a && il2cpp::ready()) {
+            up = true;
+            pm_log("boot: game assemblies ready after %.1f s", i * 0.1);
+            break;
+        }
+        if (i && i % 100 == 0) pm_log("boot: still waiting after %d s (API %d, corlib %d)", i / 10, api, corlib);
         usleep(100000);
     }
-    if (!il2cpp::ready()) {
+    if (!up) {
         pm_log("IL2CPP not found, mod disabled");
         return nullptr;
     }
@@ -136,9 +153,9 @@ static void* initThread(void*) {
     void* thread = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
     pm_log("PhiMeMod v" PM_VERSION " starting");
     bool u = unity::init();
+    bool r = u && resultInstall();  // first: isolated modes require verified save-write interception
     bool a = u && autoplayInstall();
     bool p = u && panelInstall();
-    bool r = u && resultInstall();
     bool pr = u && practiceInstall();
     bool rs = u && resumeInstall();
     bool h = u && hudInstall();  // after practice: chains onto its ScoreControl.Update hook
@@ -161,11 +178,21 @@ static void* initThread(void*) {
     bool sh = u && sketchInstall();
     bool rp = u && replayInstall();
     bool fk = u && fakeInstall();
+    bool gl = u && gameLangInstall();
+    bool lm = u && levelmodInstall();  // after course / resume: the outermost ProgressControl.Update hook
+    bool af = u && aprilfoolInstall();  // after custom (private): the outermost chapter / song select / loader hooks
+    bool fv = u && favoriteInstall();   // after aprilfool: the outermost ChapterSelector.Start hook
+    if (u) calibInstall();  // (logs its own line)
+    if (u) changelogInstall();
+    if (u) guidedInstall();
+    if (u) pausetoolsInstall();
+    if (u) devmodeInstall();
     if (u) unityLogInstall();
     pm_log("init: unity=%d autoplay=%d panel=%d result=%d practice=%d resume=%d hud=%d loading=%d "
            "critical=%d course=%d details=%d savedata=%d title=%d account=%d rks=%d resacc=%d hitsound=%d skip=%d "
-           "skin=%d challenge=%d mask=%d b30=%d retry=%d sketch=%d replay=%d fake=%d",
-           u, a, p, r, pr, rs, h, l, c, co, d, sv, ti, ac, rk, ra, hs, sk, sn, ch, mk, b3, rt, sh, rp, fk);
+           "skin=%d challenge=%d mask=%d b30=%d retry=%d sketch=%d replay=%d fake=%d gamelang=%d levelmod=%d "
+           "aprilfool=%d favorite=%d",
+           u, a, p, r, pr, rs, h, l, c, co, d, sv, ti, ac, rk, ra, hs, sk, sn, ch, mk, b3, rt, sh, rp, fk, gl, lm, af, fv);
     // this thread is about to exit: unregister it so the GC never tries to suspend a dead thread
     if (thread) il2cpp::il2cpp_thread_detach(thread);
     return nullptr;
@@ -173,6 +200,8 @@ static void* initThread(void*) {
 
 __attribute__((constructor)) static void phimeModInit() {
     claimNow();
+    pm_log("boot: PhiMeMod v" PM_VERSION " loaded");  // (opens the log, makes the mod folder on Android)
     void* th = nullptr;
     if (pthread_create(&th, nullptr, initThread, nullptr) == 0) pthread_detach(th);
+    else pm_log("boot: the init thread could not start");
 }

@@ -59,7 +59,7 @@ bool loadingInstall() {
     L.liCurrent = fieldOffset(LI, "<>2__current");
     L.wfsSeconds = fieldOffset(L.WaitForSeconds, "m_Seconds");
     if (L.startTime < 0 || L.liCurrent < 0 || L.wfsSeconds < 0) return false;
-    orig_Start = (VoidFn)hookMethod(findMethod(Loading, "Start", 0), (void*)hk_Start);
-    orig_LoadImage = (MoveNextFn)hookMethod(findMethod(LI, "MoveNext", 0), (void*)hk_LoadImage);
+    hookMethod(findMethod(Loading, "Start", 0), (void*)hk_Start, &orig_Start);
+    hookMethod(findMethod(LI, "MoveNext", 0), (void*)hk_LoadImage, &orig_LoadImage);
     return orig_Start && orig_LoadImage;
 }

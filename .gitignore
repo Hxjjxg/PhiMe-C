@@ -19,5 +19,10 @@ tests/data/
 *.zip
 assets/fonts/*.local.txt
 assets/sketch/*.bundle
+assets/gamefont/
 # 异象演出 preview music cut from the game (tools/show_bgm.py), never in git
 assets/show/
+# 冰冰冰模式 data (tools/egg/make_egg.py): derived from a fan MIDI whose terms forbid redistribution, never in git
+assets/egg/
+# Phira shader bundles (build_phira_shaders.ps1, private builds), never in git
+assets/phira/

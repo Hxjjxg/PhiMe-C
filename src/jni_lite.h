@@ -33,16 +33,19 @@ struct J {
     int pushFrame(int n) { return f<int (*)(void*, int)>(19)(e, n); }
     void popFrame() { f<JObj (*)(void*, JObj)>(20)(e, nullptr); }
     JObj globalRef(JObj o) { return f<JObj (*)(void*, JObj)>(21)(e, o); }
+    bool isInstance(JObj o, JObj c) { return o && c && f<unsigned char (*)(void*, JObj, JObj)>(32)(e, o, c); }
     JObj newObject(JObj c, JObj m, const JValue* a) { return f<JObj (*)(void*, JObj, JObj, const JValue*)>(30)(e, c, m, a); }
     JObj method(JObj c, const char* n, const char* s) { return f<JObj (*)(void*, JObj, const char*, const char*)>(33)(e, c, n, s); }
     JObj callObj(JObj o, JObj m, const JValue* a) { return f<JObj (*)(void*, JObj, JObj, const JValue*)>(36)(e, o, m, a); }
     void callVoid(JObj o, JObj m, const JValue* a) { f<void (*)(void*, JObj, JObj, const JValue*)>(63)(e, o, m, a); }
+    int callInt(JObj o, JObj m, const JValue* a) { return f<int (*)(void*, JObj, JObj, const JValue*)>(51)(e, o, m, a); }
     JObj callStaticObj(JObj c, JObj m, const JValue* a) {
         return f<JObj (*)(void*, JObj, JObj, const JValue*)>(116)(e, c, m, a);
     }
     JObj staticMethod(JObj c, const char* n, const char* s) {
         return f<JObj (*)(void*, JObj, const char*, const char*)>(113)(e, c, n, s);
     }
+    int callStaticInt(JObj c, JObj m, const JValue* a) { return f<int (*)(void*, JObj, JObj, const JValue*)>(131)(e, c, m, a); }
     void callStaticVoid(JObj c, JObj m, const JValue* a) { f<void (*)(void*, JObj, JObj, const JValue*)>(143)(e, c, m, a); }
     JObj staticField(JObj c, const char* n, const char* s) {
         return f<JObj (*)(void*, JObj, const char*, const char*)>(144)(e, c, n, s);

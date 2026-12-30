@@ -163,8 +163,8 @@ bool accountInstall() {
     const MethodInfo* logout = SFC ? findMethod(SFC, "Logout", 0) : nullptr;
     bool ok = g_become && g_loggedIn && g_setUser && login && logout;
     if (ok) {
-        orig_SFC_Login = (VoidFn)hookMethod(login, (void*)hk_SFC_Login);
-        orig_SFC_Logout = (VoidFn)hookMethod(logout, (void*)hk_SFC_Logout);
+        hookMethod(login, (void*)hk_SFC_Login, &orig_SFC_Login);
+        hookMethod(logout, (void*)hk_SFC_Logout, &orig_SFC_Logout);
         ok = orig_SFC_Login && orig_SFC_Logout;
     }
     LOG("account: game login through PhiMe's TapTap login %s (bundle ID %s: %s)", ok ? "on" : "OFF", accountBundleId(),

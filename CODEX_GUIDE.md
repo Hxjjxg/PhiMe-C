@@ -1,6 +1,7 @@
 # PhiMe Mod — guide for Codex / other agents
 
-PhiMe is a native mod for **Phigros 4.0.1.2** (Unity, IL2CPP). It is one C++ library built two ways: an iOS arm64
+PhiMe is a native mod for **Phigros 4.1.0.1** (written against 4.0.1.2: no structure / offset changes between them, see
+`docs/compare-4.1.0.1.md`; the reverse-engineering notes and `tools/il2cpp/bin` are still 4.0.1.2) (Unity, IL2CPP). It is one C++ library built two ways: an iOS arm64
 dylib (injected into the IPA) and an Android arm64 `.so` (loaded by a replacement `libmain.so`). It hooks the game
 through the IL2CPP runtime API at runtime. There is no game source and no il2cpp dump: names come from
 `global-metadata.dat` (see "Finding names" below) and are checked at runtime, with every result logged.
@@ -15,8 +16,8 @@ The user talks in Chinese and tests on an iPad (iOS) mostly; they send `PhiMeMod
 | Android .so | `powershell -ExecutionPolicy Bypass -File mod\build_android.ps1` | `mod\out\android\libPhiMeMod.so` (+ `libmain.so`) |
 | skin pack parser tests | `powershell -ExecutionPolicy Bypass -File mod\tests\build_skinpack_test.ps1` | 112 cases |
 | audio decoder tests | `powershell -ExecutionPolicy Bypass -File mod\tests\build_audiodec_test.ps1` | 64 cases (needs ffmpeg for the MP3 / FLAC fixtures) |
-| install IPA | `mod\ios\package_ipa.ps1 -Ipa game\games.Pigeon.Phigros-4.0.1.2.ipa` | `mod\out\ios\Phigros-PhiMeMod.ipa` |
-| install APK | `mod\android\repack.ps1 -Apk game\com.PigeonGames.Phigros.apk` | `mod\out\android\Phigros-PhiMeMod.apk` |
+| install IPA | `mod\ios\package_ipa.ps1 -Ipa game\Phigros-4.0.5.ipa` (the one .ipa in `game\`) | `mod\out\ios\Phigros-PhiMeMod.ipa` |
+| install APK | `mod\android\repack.ps1 -Apk game\base.apk` (the one .apk in `game\`; older ones in `game\legacy\`) | `mod\out\android\Phigros-PhiMeMod.apk` |
 | release (both fonts) | `powershell -ExecutionPolicy Bypass -File mod\release_pack.ps1` | `releases\PhiMe-v<ver>\share-SourceSerif4\` + `private-<font>\` (ipa, apk, dylib, so) |
 
 - `-Serif Local|Source` (all build / package scripts): the Latin UI font. `Local` (default) = the font named in
@@ -48,7 +49,10 @@ The user talks in Chinese and tests on an iPad (iOS) mostly; they send `PhiMeMod
   - `hookVirtual(cls, method, fn)` patches vtable slots.
   - A static delegate can be "hooked" by replacing its `invoke_impl` (hitsound.cpp: `SEPlayer.PlayHitFx`).
 - Everything Unity runs on the main thread. Per-frame work goes in `onEveryFrame(cb)` (Canvas.willRenderCanvases:
-  after animation, before rendering — writes there win over the game's animators). Max 32 callbacks.
+  after animation, before rendering — writes there win over the game's animators). Max 64 callbacks (since 1.5.78).
+  It runs INSIDE Canvas.willRenderCanvases, after the UI's own rebuild: a UI resize there can draw one frame stale
+  (`canvasForceUpdate()`). Something at the end of a frame (after all rendering) = a coroutine yielding
+  WaitForEndOfFrame: see pausetools.cpp's hooked game coroutine.
 - Unity objects can die any time: always `alive(obj)` before use; hold managed objects across frames with
   `Handle` (GC handle), never raw pointers.
 
@@ -82,7 +86,8 @@ The user talks in Chinese and tests on an iPad (iOS) mostly; they send `PhiMeMod
 | il2cpp.cpp/.h, il2cpp_api.inl | IL2CPP API, hooks | `findClass`, `findMethod(k,name,argc,firstParamType)`, `findMethodSig`, `fieldOffset`, `invokeSafe/invokeObj`, `Handle` |
 | unity.cpp/.h | UI + engine helpers | `overlayCanvas`, `image`, `text`, `onClick`, `touches`, `screenToCanvas`, `worldBounds`, `scrollArea` ... |
 | autoplay.cpp | autoplay + config | `configLoad/configSave` (all `PhiMeMod.*` prefs), `hk_PC_Start` = level start: calls every `*LevelStart` |
-| panel.cpp | settings panel (5 tabs) | 游玩 / 显示 / 其他 / 皮肤 / 关于 (license + copyright); `toggleRow`, `actionRow` (buttons → `saveAction(SAVE_*)`), `para` (wrapped text) |
+| panel.cpp | settings panel (1.5.52 layout) | screen-sized card: sidebar categories 游玩 / 界面 / 皮肤与音效 / 通用 / 关于, the page scrolls on the right. A page = `pageTitle` + sections (`secBegin(SEC_*, hue, title, hint)` … `secEnd()`: framed block on a pale tint, header taps fold it, bits in pref `PhiMeMod.uiFold`). Rows: `toggleRow` (rebuild = options under it show only while on), `stepRow`, `segRow`, `actionRow` (→ `saveAction(SAVE_*)`), `infoRow`, `paraRow`. 皮肤 → 预览 = a looping stage from `skinLookGet` (skin.cpp). Private builds fill the weak `customPanelRow` / `customPanelClick` / `customFairText`. Motion (1.5.53): section bodies and options under a switch (`subBegin(&key)` … `subEnd()`) are registered boxes - opening rebuilds then grows the box 0 -> H under a RectMask2D while the rows below slide (`animStart`), closing shrinks then rebuilds; switch track colour follows the knob; colour changes use `uiTint` / `uiFadeGroup` (unity.cpp, 0.16 s, ticked inside glideTick). Never close + reopen the panel or a dialog to refresh it: `buildCard(true)` / `buildPage(true)`, and a dialog opened from a dialog button swaps the card in place (savedata.cpp) |
+| gamelang.cpp | 游戏语言与字体 (通用 → 语言与字体, 1.5.54) | the game is localised by Application.systemLanguage (icall hooked: 40 / 10 while 游戏界面也切换 is on, MultiLanguageManager.SetLanguage to match). Scene texts with only Chinese: table kTr, applied in Text.OnEnable / set_text (vtables of Text + MultiLanguageText) while game and mod are English; misses logged \gamelang: no translation for\. Serif: font bundle assets/gamefont (build_gamefont.ps1 -> tools/gamefont/make_gamefont.py, made with UnityPy from our sketch bundle + the game's own font layout, no Unity licence needed; type trees off, type hashes from the game), each Text's old font remembered to switch back |
 | practice.cpp, practice_ui.cpp | practice mode, song-select dock | `reseed` (recreate notes at t), `practiceStart`, result guard, the 镜像/练习/自动 dock |
 | resume.cpp | replay before resuming | |
 | hud.cpp | in-level accuracy + judgement counts, timing bar + EARLY / LATE | hits come from critical.cpp (`hudOffsetHit`); the bar is a generated gradient texture |
@@ -95,7 +100,9 @@ The user talks in Chinese and tests on an iPad (iOS) mostly; they send `PhiMeMod
 | savedata.cpp | phime.json inside the game's cloud save, dialog card, first-run welcome, panel buttons | save import / export, all-unlocked save: removed for the release (`mod/disabled/saves`) |
 | cloud.cpp, account.cpp | TapTap QR login handed to the game's own SDK (Android always; iOS when the bundle ID is not `games.Pigeon.Phigros`) | cloud.cpp: event queue + cards; the network part is Java on Android, `cloud_ios.cpp` on iOS; the cloud pull was removed (`mod/disabled/saves/cloud.cpp`) |
 | cloud_ios.cpp, qr.cpp | iOS login backend (NSURLSession through the ObjC runtime, CCHmac), QR encoder (port of Qr.java) | everything dlsym'd, no link stubs |
-| b30.cpp | B30 page (Best 27 + Phi 3, 推分) | panel 游玩 tab |
+| b30.cpp | B30 page (Best 27 + Phi 3, 推分) | panel 游玩 tab; `allSongOpenState()` (所有歌曲 unlocked) |
+| favorite.cpp | 收藏夹 (1.6.5) | song-select dock 收藏 switch, button on the 所有歌曲 card, chapter "PhiMeFavorite" |
+| pausetools.cpp | pause pills 转板 / 上隐条 | Android own turn: buffer transform + mirrored touch icalls + animation |
 | perf.h/.cpp | "perf:" log lines: PhiMe's cost per frame by part, every 10 s of a song | `PerfScope` |
 | unitylog.cpp | Unity's own log / exceptions into our log | hooks DebugLogHandler icalls (the log events are stripped) |
 | filepicker.cpp | system file picker (skin import), open the mod folder | |

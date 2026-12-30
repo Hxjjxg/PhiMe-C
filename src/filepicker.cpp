@@ -22,7 +22,7 @@ static void copyStr(char* out, int cap, const char* s) {
     snprintf(out, cap, "%s", s ? s : "");
 }
 static void post(int id, int status, const char* path, const char* name) {
-    if (id != g_id || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return;
+    if (id != __atomic_load_n(&g_id, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return;
     g_rStatus = status;
     copyStr(g_rPath, sizeof g_rPath, path);
     copyStr(g_rName, sizeof g_rName, name);
@@ -48,7 +48,7 @@ static int begin(int mode, PickDone done) {
     g_done = done;
     g_mode = mode;
     g_startedAt = now;
-    return ++g_id;
+    return __atomic_add_fetch(&g_id, 1, __ATOMIC_RELEASE);
 }
 static const char* lastPart(const char* p) {
     const char* n = p;
@@ -153,7 +153,11 @@ static ObjId topController() {
     return vc;
 }
 
-static bool present(ObjId picker) {
+struct CGPoint { double x, y; };
+struct CGSize { double w, h; };
+struct CGRect { CGPoint origin; CGSize size; };
+
+static bool present(ObjId picker, bool popover = false) {
     ObjId vc = topController();
     if (!picker || !vc) {
         LOG("picker: nothing to present on");
@@ -161,6 +165,22 @@ static bool present(ObjId picker) {
         return false;
     }
     msg<void>(picker, "setDelegate:", O.delegate);
+    if (popover) {
+        ObjId dev = msg(cls("UIDevice"), "currentDevice");
+        long idiom = dev ? msg<long>(dev, "userInterfaceIdiom") : 0;
+        if (idiom == 1) {  // UIUserInterfaceIdiomPad: PhotoLibrary requires a popover anchor on iPad
+            msg<void>(picker, "setModalPresentationStyle:", (long)7);  // UIModalPresentationPopover
+            ObjId pop = msg(picker, "popoverPresentationController");
+            ObjId view = msg(vc, "view");
+            if (pop && view) {
+                CGRect b = msg<CGRect>(view, "bounds");
+                CGRect anchor{{b.size.w * 0.5 - 1.0, b.size.h * 0.5 - 1.0}, {2.0, 2.0}};
+                msg<void>(pop, "setSourceView:", view);
+                msg<void>(pop, "setSourceRect:", anchor);
+                msg<void>(pop, "setPermittedArrowDirections:", (unsigned long)0);
+            }
+        }
+    }
     msg<void>(vc, "presentViewController:animated:completion:", picker, true, (ObjId) nullptr);
     msg<void>(picker, "release");  // the presenting controller keeps it
     return true;
@@ -386,6 +406,7 @@ static bool startJava(int mode, const char* const* mimes, int nm, const char* na
     if (!envNow(j) || !setup(j)) return false;
     int id = begin(mode, done);
     if (!id) return true;
+    guidedBeforeExternal();  // pinning would block the system's picker
     if (j.pushFrame(16) != 0) {
         j.exc();
         g_done = nullptr;
@@ -421,7 +442,8 @@ bool pickerOpen(int type, const char* copyTo, PickDone done) {
 }
 
 bool pickerSave(const char* path, int type, PickDone done) {
-    const char* mime = type == PICK_JSON ? "application/json" : type == PICK_TEXT ? "text/plain" : "application/zip";
+    const char* mime = type == PICK_JSON ? "application/json" : type == PICK_TEXT ? "text/plain"
+                       : type == PICK_PNG ? "image/png" : "application/zip";
     return startJava(1, &mime, 1, lastPart(path), path, done);
 }
 
@@ -435,6 +457,7 @@ bool openFolder(const char* path) {
                       : pl > 20 && !memcmp(path, "/storage/emulated/0/", 20) ? path + 20
                                                                              : nullptr;
     if (!rel) return false;
+    guidedBeforeExternal();
     if (j.pushFrame(32) != 0) {
         j.exc();
         return false;

@@ -9,6 +9,7 @@
 // Height: g_cfg.maskPct (0..50 % of the screen, from the top).
 #include "mod.h"
 #include "practice.h"
+#include "record_lookup.h"
 
 using namespace il2cpp;
 using namespace unity;
@@ -20,23 +21,25 @@ static struct {
     const MethodInfo *texCtor, *setPixels, *texApply, *texWrap, *spriteCreate, *srSprite, *srColor;
     const MethodInfo *rLayer, *rGetLayer, *right, *rOrder, *goLayer, *goGetLayer, *cvMode, *cvOrder, *cvLayer, *hide, *trScale, *inverse,
         *transformPoint;
-    int numLists[4], scCombo;
+    int numLists[4], noteOff[4], scCombo;
     int pcJc, pcNow, pcScore, jcLines, jlAbove, jlBelow, noteTime, noteJudged, scScoreText, ccSR;
     int numLists0, jcNum;
+    FieldInfo* giMain;
+    int giLsi, lsiId, lsiLv;
     int listItems = -1, listSize = -1;
 } M;
 
 static Handle g_pc, g_band, g_sprite;
 static float g_alpha = 1, g_shown = -1;
 static int g_lines = 0;
-static float* g_times[64];  // per judge line: its notes' times, sorted
+static float* g_times[64];  // per judge line: sorted note times [0..n-1] then precomputed run ends [n..2n-1]
 static int g_timesN[64];
-static Obj* g_lineTr[64];  // each line's transform (a note's parent)
+static Handle g_lineTr[64];  // each line's transform (a note's parent)
 static const float kMinRun = 1.5f;  // a stretch of a line's notes shorter than this never clears the band
 static bool g_built = false;
 static float clearUntil = 0;  // the band stays clear until then (level time)
 static float g_pctLive = 25;  // the band height in % (smooth while the preview handle is dragged)
-static bool g_armed = false, g_preview = false;  // preview: armed from the panel, running in this level
+static bool g_armed = false, g_preview = false, g_done = false;  // preview: armed from the panel, running in this level
 static void previewFrame(Obj* pc);
 static const float kOpacity = 0.93f, kFeather = 0.07f;  // band alpha; soft edge, as a fraction of the screen height
 
@@ -60,6 +63,7 @@ static void freeTimes() {
         free(g_times[i]);
         g_times[i] = nullptr;
         g_timesN[i] = 0;
+        g_lineTr[i].clear();
     }
     g_lines = 0;
 }
@@ -67,15 +71,18 @@ static void freeTimes() {
 // From a note at time t on the line with transform `line`: how long its line's notes keep coming (gaps up to the
 // 1.5 s debounce). -1: line unknown.
 static float runAhead(Obj* line, float t) {
+    if (!line) return -1;
     for (int l = 0; l < g_lines; l++) {
-        if (!line || g_lineTr[l] != line || !g_times[l]) continue;
+        if (!g_times[l] || !g_lineTr[l].h || g_lineTr[l].get() != line) continue;
         const float* ts = g_times[l];
-        int n = g_timesN[l], i = 0;
-        while (i < n && ts[i] < t - 0.01f) i++;
-        float end = t;
-        for (; i < n && ts[i] - end <= 1.5f; i++)
-            if (ts[i] > end) end = ts[i];
-        return end - t;
+        int n = g_timesN[l], lo = 0, hi = n;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (ts[mid] <= t) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo >= n || ts[lo] - t > 1.5f) return 0;
+        return ts[n + lo] - t;
     }
     return -1;
 }
@@ -96,13 +103,12 @@ static bool collectTimes(Obj* jc) {
     for (int l = 0; l < nl && l < 64; l++) {
         g_times[l] = nullptr;
         g_timesN[l] = 0;
-        g_lineTr[l] = nullptr;
+        g_lineTr[l].clear();
         if (!alive(lines[l])) continue;
-        g_lineTr[l] = goTransform(gameObject(lines[l]));
         Obj **a = nullptr, **b = nullptr;
         int na = listView(fld<Obj*>(lines[l], M.jlAbove), &a), nb = listView(fld<Obj*>(lines[l], M.jlBelow), &b);
         if (na + nb <= 0) continue;
-        float* t = (float*)malloc(sizeof(float) * (na + nb));
+        float* t = (float*)malloc(sizeof(float) * (size_t)(na + nb) * 2);
         if (!t) continue;
         int n = 0;
         for (int i = 0; i < na; i++)
@@ -110,6 +116,14 @@ static bool collectTimes(Obj* jc) {
         for (int i = 0; i < nb; i++)
             if (b[i]) t[n++] = fld<float>(b[i], M.noteTime);
         qsort(t, n, sizeof(float), cmpf);
+        float* runEnd = t + n;
+        if (n > 0) {
+            runEnd[n - 1] = t[n - 1];
+            for (int i = n - 2; i >= 0; i--)
+                runEnd[i] = t[i + 1] - t[i] <= 1.5f ? runEnd[i + 1] : t[i];
+        }
+        Obj* tr = goTransform(gameObject(lines[l]));
+        if (tr) g_lineTr[l].set(tr);
         g_times[l] = t;
         g_timesN[l] = n;
         total += n;
@@ -243,13 +257,33 @@ static void maskFrame(void*) {
     if (!alive(pc)) {
         g_pc.clear();
         g_band.clear();
+        g_preview = false;
+        g_done = false;
         freeTimes();
         return;
+    }
+    if (!g_preview) {
+        if (!g_cfg.maskOn || g_cfg.maskPct <= 0) {  // turned off from the pause menu (pausetools.cpp) or 0%
+            Obj* off = (Obj*)g_band.get();
+            if (alive(off) && activeSelf(gameObject(off))) setActive(gameObject(off), false);
+            return;
+        }
+        float want = (float)g_cfg.maskPct;
+        if (g_pctLive != want) {
+            g_pctLive = want;
+            Obj* sr = (Obj*)g_band.get();
+            if (g_built && alive(sr)) {
+                float pct = g_pctLive / 100.f;
+                g_sprite.clear();
+                callm<void>(M.srSprite, sr, bandSprite(kFeather / (pct + kFeather)));
+            }
+        }
     }
     if (!g_built) build(pc);
     if (g_preview) previewFrame(pc);
     Obj* sr = (Obj*)g_band.get();
     if (!alive(sr)) return;
+    if (!activeSelf(gameObject(sr))) setActive(gameObject(sr), true);
     PerfScope ps(PF_MASK);
     // the HUD canvas was not there when the band was made: look again (every 10th frame, ~10 s at most)
     if (g_hudMode < 0 && g_hudTries < 600 && g_hudTries++ % 10 == 0) {
@@ -264,7 +298,8 @@ static void maskFrame(void*) {
                 g_hudMode > 0 ? ", band moved just under it" : ": an overlay, drawn over the band anyway");
     }
     Obj* jc = fld<Obj*>(pc, M.pcJc);
-    if (!g_lines && alive(jc)) collectTimes(jc);
+    bool jcAlive = alive(jc);
+    if (!g_lines && jcAlive) collectTimes(jc);
     Obj* cam = callm<Obj*>(M.camMain);
     float cx, cy, w, h;
     if (!screenWorld(cam, &cx, &cy, &w, &h)) return;
@@ -275,54 +310,68 @@ static void maskFrame(void*) {
     Obj* tr = goTransform(gameObject(sr));
     setWorldPos(tr, Vec3{cx, cy + h / 2, 0});
     if (M.trScale) callm<void>(M.trScale, tr, Vec3{(w * 1.1f) / 0.04f, total / 1.28f, 1});
-    // A note about to be judged (within 0.6 s, or a hold still being held) whose hit point sits under the band: fade
-    // out. The hit point is the note projected onto its judge line (its parent): x along the line, y = 0 in the line's
-    // space; so a slanted or vertical line counts only where its notes land (0.31.1 used whole lines and 2.5 s:
-    // lines that had passed through the band faded it for nothing).
     bool covered = false;
     float now = fld<float>(pc, M.pcNow), top = cy + h / 2, edge = top - bandH;
-    Obj* num = alive(jc) && M.jcNum >= 0 ? fld<Obj*>(jc, M.jcNum) : nullptr;
-    for (int k = 0; k < 4 && alive(num) && !covered; k++) {
-        Obj** e = nullptr;
-        int n = M.numLists[k] >= 0 ? listView(fld<Obj*>(num, M.numLists[k]), &e) : 0;
-        int off = -2;  // the note field's offset, once per list (each list holds one note type)
-        for (int i = 0; i < n && !covered; i++) {
-            Obj* c = e[i];
-            if (!c) continue;
-            if (off == -2) off = infoOffset(c);
-            Obj* note = off >= 0 ? fld<Obj*>(c, off) : nullptr;
-            if (!note) continue;
-            float dt = fld<float>(note, M.noteTime) - now;
-            // Strict (the user: rather covered too much than cleared for nothing). No judge line geometry any more
-            // (0.32.4/0.32.5 got hit points like y = 95 and cleared the band for notes far below it): a note due within
-            // 0.2 s is next to its hit point, so it alone decides: in the band right now -> clear.
-            if (dt < -0.05f || dt > 0.2f) continue;
-            if (!alive(c)) continue;
-            Obj* ntr = goTransform(gameObject(c));
-            Vec3 at = worldPos(ntr);
-            bool noteIn = at.y > edge + h * 0.02f && at.y < top + h * 0.05f && at.x > cx - w / 2 && at.x < cx + w / 2;
-            if (!noteIn) continue;
-            // a short show (a line passing through the band with a note or two) does not clear it: the note's line must
-            // keep having notes for 1.5 s from here (line unknown: stay covered)
-            float tn = fld<float>(note, M.noteTime), run = runAhead(parentOf(ntr), tn);
-            static int logged = 0;
-            if (run < kMinRun) {
-                static float lastKept = -1;
-                if (logged < 16 && tn != lastKept) {
-                    lastKept = tn;
-                    logged++;
-                    LOG("mask: kept at %.2f s: a note in the band, its line's notes last %.2f s", now, run);
-                }
-                continue;
+    Obj* num = !g_preview && pct > 0 && jcAlive && M.jcNum >= 0 ? fld<Obj*>(jc, M.jcNum) : nullptr;
+    if (alive(num)) {
+        const int timeOff = M.noteTime;
+        const float minY = edge + h * 0.02f, maxY = top + h * 0.05f, minX = cx - w / 2, maxX = cx + w / 2;
+        for (int k = 0; k < 4 && !covered; k++) {
+            Obj** e = nullptr;
+            int n = M.numLists[k] >= 0 ? listView(fld<Obj*>(num, M.numLists[k]), &e) : 0;
+            if (n <= 0) continue;
+            int off = M.noteOff[k];
+            if (off < 0) {
+                for (int i = 0; i < n && off < 0; i++)
+                    if (e[i]) off = infoOffset(e[i]);
+                if (off >= 0) M.noteOff[k] = off;
             }
-            covered = true;
-            if (logged < 16) {
-                logged++;
-                LOG("mask: cleared at %.2f s by a note at (%.2f, %.2f) due in %.2f s, its line's notes last %.2f s; band "
-                    "y %.2f..%.2f", now, at.x, at.y, dt, run, edge, top);
+            if (off < 0) continue;
+            for (int i = 0; i < n; i++) {
+                if (i + 16 < n && e[i + 16]) __builtin_prefetch((char*)e[i + 16] + off);
+                if (i + 8 < n && e[i + 8]) {
+                    Obj* pn = fld<Obj*>(e[i + 8], off);
+                    if (pn) __builtin_prefetch((char*)pn + timeOff);
+                }
+                Obj* c = e[i];
+                if (!c) continue;
+                Obj* note = fld<Obj*>(c, off);
+                if (!note) continue;
+                float tn = fld<float>(note, timeOff);
+                float dt = tn - now;
+                // Strict (the user: rather covered too much than cleared for nothing). No judge line geometry any more
+                // (0.32.4/0.32.5 got hit points like y = 95 and cleared the band for notes far below it): a note due within
+                // 0.2 s is next to its hit point, so it alone decides: in the band right now -> clear.
+                if (dt < -0.05f || dt > 0.2f) continue;
+                if (!alive(c)) continue;
+                Obj* ntr = goTransform(gameObject(c));
+                Vec3 at = worldPos(ntr);
+                bool noteIn = at.y > minY && at.y < maxY && at.x > minX && at.x < maxX;
+                if (!noteIn) continue;
+                // a short show (a line passing through the band with a note or two) does not clear it: the note's line must
+                // keep having notes for 1.5 s from here (line unknown: stay covered)
+                float run = runAhead(parentOf(ntr), tn);
+                static int logged = 0;
+                if (run < kMinRun) {
+                    static float lastKept = -1;
+                    if (logged < 16 && tn != lastKept) {
+                        lastKept = tn;
+                        logged++;
+                        LOG("mask: kept at %.2f s: a note in the band, its line's notes last %.2f s", now, run);
+                    }
+                    continue;
+                }
+                covered = true;
+                if (logged < 16) {
+                    logged++;
+                    LOG("mask: cleared at %.2f s by a note at (%.2f, %.2f) due in %.2f s, its line's notes last %.2f s; band "
+                        "y %.2f..%.2f", now, at.x, at.y, dt, run, edge, top);
+                }
+                break;
             }
         }
-    }    // once cleared, stay clear 1.5 s after the last covered frame: no going black between notes
+    }
+    // once cleared, stay clear 1.5 s after the last covered frame: no going black between notes
     float tnow = timeSinceLevelLoad();
     if (covered) clearUntil = tnow + 1.5f;
     bool clear = covered || tnow < clearUntil;
@@ -342,7 +391,7 @@ static void maskFrame(void*) {
 // / autoplay.cpp ask maskPreviewPending / maskPreviewActive), the game's HUD hidden, a handle on the band's lower edge
 // (drag: smooth; release: whole %) and 确认 at the bottom: saves the height and opens the game's pause menu to leave.
 static Handle g_ui, g_handle, g_handleText, g_hudGroup;
-static bool g_dragging = false, g_done = false;
+static bool g_dragging = false;
 static int g_touchId = -1;
 static const Vec2 kHandle{220, 52}, kOk{220, 64};
 
@@ -350,8 +399,41 @@ bool maskPreviewPending() { return g_armed; }
 bool maskPreviewLevel() { return g_preview && alive((Obj*)g_pc.get()); }  // this level is (or was) the preview
 bool maskPreviewActive() { return g_preview && !g_done && alive((Obj*)g_pc.get()); }
 void maskPreviewArm() {
+    if (!sandboxReady()) {
+        LOG("mask: preview arm refused: save sandbox unavailable (%s)", sandboxMissingHooks());
+        g_armed = false;
+        return;
+    }
     g_armed = true;
-    LOG("mask: preview armed for the next level");
+    LOG("mask: preview armed for Rrhar'il AT");
+}
+void maskPreviewDisarm(const char* reason) {
+    if (!g_armed) return;
+    g_armed = false;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG("mask: preview disarmed (%s)", reason ? reason : "cancelled");
+    }
+}
+bool maskPreviewLevelBegin() {
+    if (!g_armed) return false;
+    Obj* gi = nullptr;
+    if (M.giMain) il2cpp_field_static_get_value(M.giMain, &gi);
+    Obj* lsi = gi && M.giLsi >= 0 ? fld<Obj*>(gi, M.giLsi) : nullptr;
+    char id[128] = "", lv[16] = "";
+    if (lsi && M.lsiId >= 0) utf8(fld<Il2CppString*>(lsi, M.lsiId), id, sizeof id);
+    if (lsi && M.lsiLv >= 0) utf8(fld<Il2CppString*>(lsi, M.lsiLv), lv, sizeof lv);
+    if (!maskPreviewIsTargetChart(id, lv)) {
+        g_armed = false;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG("mask: armed preview cleared (level '%s' %s is not Rrhar'il AT)", id[0] ? id : "?", lv[0] ? lv : "?");
+        }
+        return false;
+    }
+    return true;
 }
 
 static void paintHandle() {
@@ -445,6 +527,11 @@ static void previewFrame(Obj* pc) {
 // Song select -> Rrhar'il AT, started right away (the play button's own start method). Every step is checked and
 // logged; false = do it by hand (the panel says how)
 bool maskPreviewStart() {
+    if (!sandboxReady()) {
+        LOG("mask: preview start refused: save sandbox unavailable (%s)", sandboxMissingHooks());
+        g_armed = false;
+        return false;
+    }
     Il2CppClass* SS = findClass("", "SongSelector");
     Il2CppClass* Item = findClass("", "SongSelectorItem");
     Obj* ss = SS ? findObjectOfType(SS) : nullptr;
@@ -507,10 +594,11 @@ void maskLevelStart(Obj* pc) {
     g_hudGroup.clear();
     g_dragging = false;
     g_done = false;
-    g_preview = g_armed;  // armed from the panel: this level is the adjusting preview
+    g_preview = g_armed && sandboxReady();  // armed from the panel: this level is the adjusting preview
     g_armed = false;
     g_pctLive = (float)g_cfg.maskPct;
-    if (!M.ok || (!g_preview && (!g_cfg.maskOn || g_cfg.maskPct <= 0))) return;
+    // with the pause menu switch the band may be turned on mid-song (even from 0%): keep the level bound
+    if (!M.ok || (!g_preview && !g_cfg.maskPause && (!g_cfg.maskOn || g_cfg.maskPct <= 0))) return;
     g_pc.set(pc);
     static bool registered = false;
     if (!registered) {
@@ -579,9 +667,12 @@ bool maskInstall() {
     M.inverse = findMethodSig(Tr, "InverseTransformPoint", 1, v3);
     M.transformPoint = findMethodSig(Tr, "TransformPoint", 1, v3);
     const char* lists[4] = {"clickControls", "dragControls", "holdControls", "flickControls"};
-    for (int i = 0; i < 4; i++) M.numLists[i] = NUM ? fieldOffset(NUM, lists[i]) : -1;
-    if (const MethodInfo* ap = findMethod(PC, "OnApplicationPause", 1))
-        orig_appPause = (AppPauseFn)hookMethod(ap, (void*)hk_appPause);
+    const char* ctls[4] = {"ClickControl", "DragControl", "HoldControl", "FlickControl"};
+    for (int i = 0; i < 4; i++) {
+        M.numLists[i] = NUM ? fieldOffset(NUM, lists[i]) : -1;
+        Il2CppClass* ck = findClass("", ctls[i]);
+        M.noteOff[i] = ck ? fieldOffset(ck, "noteInfor") : -1;
+    }
     M.pcJc = fieldOffset(PC, "judgeControl");
     M.pcNow = fieldOffset(PC, "nowTime");
     M.pcScore = fieldOffset(PC, "scoreControl");
@@ -594,11 +685,19 @@ bool maskInstall() {
     M.scCombo = SC ? fieldOffset(SC, "comboText") : -1;
     M.numLists0 = NUM ? fieldOffset(NUM, "clickControls") : -1;
     M.ccSR = CC ? fieldOffset(CC, "_spriteRenderer") : -1;
+    Il2CppClass* GI = findClass("", "GameInformation");
+    Il2CppClass* LSI = findClass("", "LevelStartInfo");
+    M.giMain = GI ? il2cpp_class_get_field_from_name(GI, "_main") : nullptr;
+    M.giLsi = GI ? fieldOffset(GI, "levelStartInfo") : -1;
+    M.lsiId = LSI ? fieldOffset(LSI, "songsId") : -1;
+    M.lsiLv = LSI ? fieldOffset(LSI, "songsLevel") : -1;
     const void* must[] = {M.camMain, M.orthoSize, M.aspect, M.isOrtho, M.texCtor, M.setPixels, M.texApply,
                           M.spriteCreate, M.srSprite, M.srColor, M.rLayer, M.rOrder, M.cvMode, M.cvOrder, M.cvLayer,
                           M.trScale, M.right};
     M.ok = M.pcJc >= 0 && M.pcNow >= 0 && M.jcLines >= 0 && M.noteTime >= 0;
     for (const void* p : must) M.ok = M.ok && p;
+    if (const MethodInfo* ap = findMethod(PC, "OnApplicationPause", 1))
+        hookMethod(ap, (void*)hk_appPause, &orig_appPause);
     LOG("mask: %s", M.ok ? "ready" : "off (methods missing)");
     return M.ok;
 }

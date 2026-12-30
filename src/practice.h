@@ -32,6 +32,7 @@ void practiceReplaySeek(float t);    // chart + music at t (notes before t not m
 void practiceReplaySpeed(float s);   // 0.5 .. 2
 void practiceReplayPlay(bool play);  // video-player pause / go on (the game's pause menu stays hidden)
 void replayReachedEnd();             // replay.cpp: the song is over (pause there, show the bar)
+int replayNotePending(Obj* chartNote, float t);  // replay.cpp: -1 unknown/fake, 0 scored before t, 1 pending at/after t
 
 // practice_ui.cpp
 void editorOpen();

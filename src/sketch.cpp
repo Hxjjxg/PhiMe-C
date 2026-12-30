@@ -3101,7 +3101,7 @@ static void fxInstall() {
         for (int i = 0; i < 3; i++) {
             const MethodInfo* m = method(X.Block, names[i], 0);
             if (m && m->klass == X.Block) {
-                *originals[i] = (void(*)(Obj*, const MethodInfo*))hookMethod(m, hooks[i]);
+                hookMethod(m, hooks[i], originals[i]);
                 if (*originals[i]) g_blockObserver = true;
             }
         }

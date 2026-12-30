@@ -144,30 +144,47 @@ static void tintMaterial(Obj* mat, const char* prop, Color k) {
 // material and colour (the copies are reused by every later spark)
 struct SkinMat {
     Handle src, copy;
+    Obj *rSrc, *rCopy;  // raw pointers rooted by the Handles above (IL2CPP's GC does not move objects)
     uint32_t key;
 };
 static SkinMat g_skinMats[16];
 static int g_skinMatN = 0;
+static void skinMatDrop(int i) {
+    g_skinMats[i].src.clear();
+    g_skinMats[i].copy.clear();
+    int last = --g_skinMatN;
+    if (i != last) g_skinMats[i] = g_skinMats[last];
+    g_skinMats[last] = {};
+}
 void critTintRenderer(Obj* r, Color k) {
     if (!C.ok || !C.getShared || !C.setMat || !C.matCtor || !alive(r)) return;
     Obj* cur = callm<Obj*>(C.getShared, r);
     if (!cur) return;
     uint32_t key = ((uint32_t)(k.r * 255) << 24) | ((uint32_t)(k.g * 255) << 16) | ((uint32_t)(k.b * 255) << 8) |
                    (uint32_t)(k.a * 255);
-    for (int i = 0; i < g_skinMatN; i++)  // a copy destroyed after all: forget it, a new one is made
-        if (!alive((Obj*)g_skinMats[i].copy.get()) || !alive((Obj*)g_skinMats[i].src.get())) {
-            g_skinMats[i].src.clear();
-            g_skinMats[i].copy.clear();
-            g_skinMats[i] = g_skinMats[--g_skinMatN];
-            i--;
-        }
+    // Look up a hit first (checking alive only on a match) and sweep dead entries only on a cache miss
     for (int i = 0; i < g_skinMatN; i++) {
-        if (g_skinMats[i].copy.get() == cur) return;  // already ours
-        if (g_skinMats[i].src.get() == cur && g_skinMats[i].key == key) {
-            callm<void>(C.setMat, r, (Obj*)g_skinMats[i].copy.get());
+        if (g_skinMats[i].rCopy == cur) {
+            if (alive(cur)) return;  // already ours
+            skinMatDrop(i);
             return;
         }
+        if (g_skinMats[i].rSrc == cur && g_skinMats[i].key == key) {
+            Obj* cp = g_skinMats[i].rCopy;
+            if (!alive(cur)) {
+                skinMatDrop(i);
+                return;
+            }
+            if (alive(cp)) {
+                callm<void>(C.setMat, r, cp);
+                return;
+            }
+            skinMatDrop(i--);
+        }
     }
+    if (!alive(cur)) return;
+    for (int i = 0; i < g_skinMatN; i++)  // a copy or source destroyed after all: forget it before adding another
+        if (!alive(g_skinMats[i].rCopy) || !alive(g_skinMats[i].rSrc)) skinMatDrop(i--);
     if (g_skinMatN >= 16) return;
     Obj* mat = il2cpp_object_new(C.Material);
     callm<void>(C.matCtor, mat, cur);
@@ -183,6 +200,8 @@ void critTintRenderer(Obj* r, Color k) {
     SkinMat& m = g_skinMats[g_skinMatN++];
     m.src.set(cur);
     m.copy.set(mat);
+    m.rSrc = cur;
+    m.rCopy = mat;
     m.key = key;
     callm<void>(C.setMat, r, mat);
     LOG("critical: skin colour %.2f %.2f %.2f on a %s material", k.r, k.g, k.b,
@@ -476,11 +495,14 @@ bool critRunNotes(Obj* num, void (*orig)(Obj*, const MethodInfo*), const MethodI
     int n;
     if (listOf(fld<Obj*>(num, C.numLists[0]), &items, &n))
         for (int i = 0; i < n && held < 64; i++) {
+            // (every frame over every tap of the chart: the flags first, nothing else for the many that are not judged)
+            if (i + 8 < n && items[i + 8]) __builtin_prefetch((char*)items[i + 8] + C.ccNote);
             Obj* cc = items[i];
             Obj* note = cc ? fld<Obj*>(cc, C.ccNote) : nullptr;
-            if (!note || noteIsFake(note)) continue;  // (a fake keeps isJudged on and its realTime far away)
+            if (!note) continue;
             bool a = fld<bool>(cc, C.ccJudged), b = fld<bool>(note, C.noteJudged);
             if (!a && !b) continue;
+            if (noteIsFake(note)) continue;  // (a fake keeps isJudged on and its realTime far away)
             float off = fld<float>(note, C.noteTime) - now, t = absf(off);
             if (counting) hudOffsetHit(cc, off);  // the timing bar / EARLY LATE (hud.cpp)
             if (D.tapsLogged < 8 && counting) {
@@ -509,12 +531,13 @@ bool critRunNotes(Obj* num, void (*orig)(Obj*, const MethodInfo*), const MethodI
     int holds = 0;
     if (listOf(fld<Obj*>(num, C.numLists[2]), &items, &n))
         for (int i = 0; i < n && holds < 2048; i++) {
+            if (i + 8 < n && items[i + 8]) __builtin_prefetch((char*)items[i + 8] + C.hJudgeOver);
             Obj* h = items[i];
             if (!h || fld<bool>(h, C.hJudgeOver)) continue;
             g_holds[holds++] = HoldSnap{h};
             if (fld<bool>(h, C.hJudged)) continue;
             Obj* note = fld<Obj*>(h, C.hNote);
-            if (!note || noteIsFake(note) || !(fld<bool>(h, C.hIsJudged) || fld<bool>(note, C.noteJudged))) continue;
+            if (!note || !(fld<bool>(h, C.hIsJudged) || fld<bool>(note, C.noteJudged)) || noteIsFake(note)) continue;
             float t = absf(fld<float>(note, C.noteTime) - now);
             if (counting) hudOffsetHit(h, fld<float>(note, C.noteTime) - now);
             if (t >= pr) continue;
@@ -1004,10 +1027,10 @@ bool criticalInstall() {
     Il2CppClass* Txt = findClass("UnityEngine.UI", "Text");
     g_txtOverflow = Txt ? findMethod(Txt, "set_horizontalOverflow", 1) : nullptr;
     g_txtAlign = Txt ? findMethod(Txt, "set_alignment", 1) : nullptr;
+    C.ok = true;
     // optional: without it the plain-Perfect taps rely on perfectJudge alone
     Il2CppClass* Object = findClass("UnityEngine", "Object");
-    o_clone = (CloneFn)hookIcall(Object ? findMethod(Object, "Internal_CloneSingle", 1) : nullptr,
-                                 "UnityEngine.Object::Internal_CloneSingle(UnityEngine.Object)", (void*)hk_clone);
-    C.ok = true;
+    hookIcall(Object ? findMethod(Object, "Internal_CloneSingle", 1) : nullptr,
+              "UnityEngine.Object::Internal_CloneSingle(UnityEngine.Object)", (void*)hk_clone, &o_clone);
     return true;
 }

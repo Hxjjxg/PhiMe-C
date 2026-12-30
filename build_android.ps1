@@ -21,7 +21,7 @@ $link = @("-shared", "-fuse-ld=lld", "-Wl,-z,max-page-size=16384", "-Wl,--build-
 
 # ---- link-time stubs for system libraries ----
 $stubs = @{
-  "libc.so"   = "open read pread lseek write close mkdir rename unlink _exit stat time snprintf vsnprintf strlen strcmp memcmp memcpy memmove memset calloc malloc realloc free qsort getenv usleep pthread_create pthread_detach"
+  "libc.so"   = "open read pread lseek write close mkdir rmdir rename unlink _exit stat time snprintf vsnprintf strlen strcmp memcmp memcpy memmove memset calloc malloc realloc free qsort getenv usleep pthread_create pthread_detach __errno"
   "libm.so"   = "cos sin sincos sincosf pow exp log ldexp"
   "libdl.so"  = "dlopen dlsym dlerror"
   "liblog.so" = "__android_log_print"
@@ -44,6 +44,7 @@ $java = Get-ChildItem $pk -Recurse -Filter *.java
 if (-not (Test-Path $inc) -or ($java | Where-Object { $_.LastWriteTime -gt (Get-Item $inc).LastWriteTime })) {
   $jdk = (Get-ChildItem "C:\Program Files\Microsoft" -Directory -Filter "jdk-*" | Sort-Object Name | Select-Object -Last 1).FullName
   $d8 = Join-Path $env:LOCALAPPDATA "PhiMeTools\bt\android-14\lib\d8.jar"
+  if (-not (Test-Path $d8)) { $d8 = Join-Path $env:LOCALAPPDATA "Android\Sdk\cmdline-tools\latest\lib\r8.jar" }
   $jb = Join-Path $out "picker"
   Remove-Item -Recurse -Force $jb -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force "$jb\stubs", "$jb\classes", "$jb\dex" | Out-Null
@@ -77,7 +78,7 @@ $fontsDir = (Join-Path $root "assets\fonts").Replace('\', '/')
 . (Join-Path $root "serif_font.ps1")
 $sketchBundle = (Join-Path $root "assets\sketch\phisketch_android.bundle").Replace('\', '/')
 if (-not (Test-Path -LiteralPath $sketchBundle)) { throw "sketch bundle missing: $sketchBundle" }
-$assetsHeader = (pmAssetsHeader $fontsDir $Serif) + "#define PM_SKETCH_BUNDLE `"$sketchBundle`"`n"
+$assetsHeader = (pmAssetsHeader $fontsDir $Serif) + "#define PM_SKETCH_BUNDLE `"$sketchBundle`"`n" + (pmGameFontDefine $root $fontsDir $Serif "android") + (pmEggDefine $root) + (pmAprilFoolDefine $root) + (pmReleaseDefine)
 [IO.File]::WriteAllText((Join-Path $out "pm_assets.h"), $assetsHeader)
 $mod = Join-Path $out "libPhiMeMod.so"
 & "$llvm\clang++.exe" @common "-std=c++17" "-fvisibility=hidden" "-nostdinc++" "-I$out" "-idirafter$(Join-Path $root 'src\third_party\libc')" @link "-Wl,-soname,libPhiMeMod.so" `
@@ -91,5 +92,22 @@ $loader = Join-Path $out "libmain.so"
 if ($LASTEXITCODE -ne 0) { throw "loader build failed" }
 
 & "$llvm\llvm-strip.exe" --strip-unneeded $mod $loader
+# Append 56-byte integrity trailer ("PHIMEEND" + uint64 payloadLen + SHA-256 + "ENDPHIME") for update.cpp & loader.cpp
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$fs = [IO.File]::Open($mod, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+try {
+  [uint64]$payloadLen = $fs.Length
+  $hash = $sha.ComputeHash($fs)
+  $trailer = New-Object byte[] 56
+  [Text.Encoding]::ASCII.GetBytes("PHIMEEND").CopyTo($trailer, 0)
+  [BitConverter]::GetBytes($payloadLen).CopyTo($trailer, 8)
+  $hash.CopyTo($trailer, 16)
+  [Text.Encoding]::ASCII.GetBytes("ENDPHIME").CopyTo($trailer, 48)
+  $fs.Seek(0, [IO.SeekOrigin]::End) | Out-Null
+  $fs.Write($trailer, 0, $trailer.Length)
+} finally {
+  $fs.Dispose()
+  $sha.Dispose()
+}
 Write-Host "built $mod ($((Get-Item $mod).Length) bytes)"
 Write-Host "built $loader ($((Get-Item $loader).Length) bytes)"

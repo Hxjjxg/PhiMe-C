@@ -225,11 +225,11 @@ float measure(const char* s, float px, bool bold, float wrap, float* height, boo
     return w;
 }
 
-// draws `s` at `px` into a new RGBA image (white, coverage in alpha, top row first) with `pad` px around it.
-// align: 0 left, 1 centre, 2 right (each line in the widest one). Free *rgba with free().
-bool render(const char* s, float px, bool bold, float wrap, int align, int pad, unsigned char** rgba, int* w, int* h,
-            float* textW, float* textH, bool marker) {
-    *rgba = nullptr;
+// draws `s` at `px` into a new coverage image (one byte per pixel, top row first) with `pad` px around it.
+// align: 0 left, 1 centre, 2 right (each line in the widest one). Free *alpha with free().
+bool renderAlpha(const char* s, float px, bool bold, float wrap, int align, int pad, unsigned char** alpha, int* w,
+                 int* h, float* textW, float* textH, bool marker) {
+    *alpha = nullptr;
     if (!ready() || !s || px < 1) return false;
     Layout L;
     if (!layout(s, px, bold, wrap, &L, marker)) return false;
@@ -246,7 +246,7 @@ bool render(const char* s, float px, bool bold, float wrap, int align, int pad, 
     unsigned char* a = (unsigned char*)calloc((size_t)W * H, 1);
     if (!a) return false;
     unsigned char* tmp = nullptr;
-    int tmpCap = 0;
+    size_t tmpCap = 0;
     for (int ln = 0; ln < L.lines; ln++) {
         float x0 = pad + 1 + (align == 1 ? (maxW - L.lineW[ln]) / 2 : align == 2 ? maxW - L.lineW[ln] : 0);
         float base = pad + 1 + L.asc + ln * L.lineH;
@@ -261,11 +261,17 @@ bool render(const char* s, float px, bool bold, float wrap, int align, int pad, 
             stbtt_GetGlyphBitmapBoxSubpixel(&g_f[g.face], g.glyph, sc, sc, sub, 0, &bx0, &by0, &bx1, &by1);
             int gw = bx1 - bx0, gh = by1 - by0;
             if (gw <= 0 || gh <= 0) continue;
-            if (gw * gh > tmpCap) {
+            size_t need = (size_t)gw * (size_t)gh;
+            if (need > tmpCap) {
+                unsigned char* nt = (unsigned char*)malloc(need);
+                if (!nt) {
+                    free(tmp);
+                    free(a);
+                    return false;
+                }
                 free(tmp);
-                tmpCap = gw * gh;
-                tmp = (unsigned char*)malloc(tmpCap);
-                if (!tmp) break;
+                tmp = nt;
+                tmpCap = need;
             }
             stbtt_MakeGlyphBitmapSubpixel(&g_f[g.face], tmp, gw, gh, gw, sc, sc, sub, 0, g.glyph);
             int by = (int)__builtin_floor(base) + by0;
@@ -288,6 +294,20 @@ bool render(const char* s, float px, bool bold, float wrap, int align, int pad, 
         }
     }
     free(tmp);
+    *alpha = a;
+    *w = W;
+    *h = H;
+    return true;
+}
+
+// draws `s` at `px` into a new RGBA image (white, coverage in alpha, top row first) with `pad` px around it.
+// align: 0 left, 1 centre, 2 right (each line in the widest one). Free *rgba with free().
+bool render(const char* s, float px, bool bold, float wrap, int align, int pad, unsigned char** rgba, int* w, int* h,
+            float* textW, float* textH, bool marker) {
+    *rgba = nullptr;
+    unsigned char* a = nullptr;
+    int W = 0, H = 0;
+    if (!renderAlpha(s, px, bold, wrap, align, pad, &a, &W, &H, textW, textH, marker)) return false;
     unsigned char* out = (unsigned char*)malloc((size_t)W * H * 4);
     if (!out) {
         free(a);

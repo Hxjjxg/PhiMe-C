@@ -12,10 +12,11 @@ int channels() { return g_channels; }
 
 static float g_ring[kMaxCh][kRing];
 static long g_write = 0;               // frames written so far
+static long g_validFrom = 0;           // earliest frame after the last reset/seek
 static double g_grainStart[2];         // input position where each grain started reading
 static int g_grainT[2] = {0, kGrain / 2};
 static volatile float g_ratio = 1.f;   // read rate = 1 / speed
-static volatile int g_resetReq = 1;  // first buffer initialises the grains
+static int g_resetReq = 1;             // first buffer initialises the grains
 static float g_window[kGrain];
 static bool g_init = false;
 
@@ -36,7 +37,7 @@ void setSpeed(float speed) {
     g_ratio = 1.f / speed;
 }
 
-void reset() { g_resetReq = 1; }
+void reset() { __atomic_store_n(&g_resetReq, 1, __ATOMIC_RELEASE); }
 
 static inline float readAt(int ch, double pos) {
     long i = (long)pos;
@@ -56,8 +57,8 @@ void process(float* data, int frames, int channels) {
     g_channels = channels;
     if (channels > kMaxCh) return;  // unexpected layout: leave the audio untouched
     float ratio = g_ratio;
-    if (g_resetReq) {
-        g_resetReq = 0;
+    if (__atomic_exchange_n(&g_resetReq, 0, __ATOMIC_ACQ_REL)) {
+        g_validFrom = g_write;
         g_grainT[0] = 0;
         g_grainT[1] = kGrain / 2;
         g_grainStart[0] = g_grainStart[1] = newGrainStart(ratio);
@@ -75,8 +76,12 @@ void process(float* data, int frames, int channels) {
             }
             double pos = g_grainStart[g] + (double)g_grainT[g] * ratio;
             if (pos > (double)g_write - 2) pos = (double)g_write - 2;  // never read the future
-            float w = g_window[g_grainT[g]];
-            for (int c = 0; c < channels; c++) out[c] += w * readAt(c, pos);
+            if (pos >= (double)g_validFrom && g_write - g_validFrom >= 2) {
+                double age = pos - (double)g_validFrom;
+                float fade = age < 64.0 ? (float)(age / 64.0) : 1.0f;
+                float w = g_window[g_grainT[g]] * fade;
+                for (int c = 0; c < channels; c++) out[c] += w * readAt(c, pos);
+            }
             g_grainT[g]++;
         }
         for (int c = 0; c < channels; c++) data[f * channels + c] = out[c];

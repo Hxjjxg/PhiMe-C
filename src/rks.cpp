@@ -308,8 +308,8 @@ bool rksInstall() {
     K.sfcRks = SFC ? fieldOffset(SFC, "rks") : -1;
     const MethodInfo* pbcStart = PBC ? findMethod(PBC, "Start", 0) : nullptr;
     const MethodInfo* sfcStart = SFC ? findMethod(SFC, "Start", 0) : nullptr;
-    if (K.get && pbcStart && K.pbcRank >= 0) orig_PBC_Start = (VoidFn)hookMethod(pbcStart, (void*)hk_PBC_Start);
-    if (K.get && sfcStart && K.sfcRks >= 0) orig_SFC_Start = (VoidFn)hookMethod(sfcStart, (void*)hk_SFC_Start);
+    if (K.get && pbcStart && K.pbcRank >= 0) hookMethod(pbcStart, (void*)hk_PBC_Start, &orig_PBC_Start);
+    if (K.get && sfcStart && K.sfcRks >= 0) hookMethod(sfcStart, (void*)hk_SFC_Start, &orig_SFC_Start);
     LOG("rks: 3 decimals in the player bar %s, account page %s", orig_PBC_Start ? "on" : "off",
         orig_SFC_Start ? "on" : "off");
     return orig_PBC_Start != nullptr;

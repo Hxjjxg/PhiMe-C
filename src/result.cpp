@@ -5,6 +5,7 @@
 //  - The result screen's auto-sync widget does not sync and says "Not Saved".
 //  - The rating letter (φ) is shown upside down with Clawd sitting on top: Clawd played this one.
 #include "mod.h"
+#include "record_logic.h"
 
 using namespace il2cpp;
 using namespace unity;
@@ -14,8 +15,35 @@ static bool g_sandbox = false;
 static int g_scenes[4];
 static int g_sceneCount = 0;
 static int g_blocked = 0;
+static pmdata::SandboxHooks g_sandboxHooks;
+static bool g_sandboxReady = false;
+static char g_sandboxMissing[256] = "not installed";
+
+bool sandboxReady() { return __atomic_load_n(&g_sandboxReady, __ATOMIC_ACQUIRE); }
+const char* sandboxMissingHooks() { return sandboxReady() ? "" : g_sandboxMissing; }
+
+void sandboxRefuseDialog(const char* modeName) {
+    static char body[560];
+    const char* name = modeName && modeName[0] ? modeName : T("该模式", "This mode");
+    const char* miss = sandboxMissingHooks();
+    snprintf(body, sizeof body,
+             T("%s 无法开启：正式存档保护未成功安装。为防止污染正式成绩与云存档，已禁止进入隔离模式。\n\n"
+               "缺失拦截：%s\n\n请检查是否与其他插件冲突或游戏版本不匹配，并查看日志。",
+               "%s cannot start: official save protection failed to install. Isolated modes are blocked to protect "
+               "your official records and cloud save.\n\nMissing hook(s): %s\n\nCheck for conflicting mods or a game "
+               "version mismatch, and inspect the log."),
+             name, miss && miss[0] ? miss : T("未知", "unknown"));
+    saveMessage(T("无法开启隔离模式", "Isolated mode unavailable"), body);
+}
 
 void sandboxBegin(bool on) {
+    if (on && !sandboxReady()) {
+        PM_ONCE("ERROR: sandboxBegin(true) called while save sandbox is not ready");
+        g_sandbox = false;
+        g_sceneCount = 0;
+        g_blocked = 0;
+        return;
+    }
     g_sandbox = on;
     g_sceneCount = 0;
     g_blocked = 0;
@@ -106,7 +134,12 @@ static void setSyncTexts(Obj* asc) {
     for (int off : offs) {
         Obj* t = off >= 0 ? fld<Obj*>(asc, off) : nullptr;
         // a course-mode record is kept by PhiMe (phime.json) and goes up with the game's next cloud sync
-        if (alive(t)) setText(t, courseLevelActive() && !autoplayLevelActive() ? "Saved, Uploads Next Sync" : "Not Saved");
+        // an April Fools result is kept by PhiMe (aprilfool_records.txt) and rides along with the next cloud sync
+        const char* s = autoplayLevelActive()     ? "Not Saved"
+                        : aprilfoolLevelActive()  ? "Saved, Uploads Next Sync"
+                        : courseLevelActive()     ? "Saved, Uploads Next Sync"
+                                                  : "Not Saved";
+        if (alive(t)) setText(t, s);
     }
 }
 
@@ -220,11 +253,14 @@ static void resultFrame(void*) {
 static Obj* hk_LOC_Start(Obj* self, const MethodInfo* m) {
     PM_ONCE("hook alive: LevelOverControl.Start");
     if (courseClean()) return orig_LOC_Start(self, m);  // the game's course mode: its own result screen
+    practiceResultDiag();
     critResultStart(self);
     courseResultStart(self);
     detailsResultStart(self);
     resAccStart(self);
     replayResultStart(self);
+    eggResultStart(self);
+    aprilfoolResultStart(self);
     if (autoplayLevelActive()) {
         sandboxAddScene();  // the result scene belongs to the sandbox too
         g_loc.set(self);
@@ -238,29 +274,36 @@ static Obj* hk_LOC_Start(Obj* self, const MethodInfo* m) {
 }
 
 bool resultInstall() {
+    g_sandboxHooks = pmdata::SandboxHooks{};
+    __atomic_store_n(&g_sandboxReady, false, __ATOMIC_RELEASE);
     Il2CppClass* PP = findClass("UnityEngine", "PlayerPrefs");
     Il2CppClass* ASC = findClass("", "AutoSyncControl");
     Il2CppClass* LOC = findClass("", "LevelOverControl");
     g_LOCk = LOC;
     g_PCk = findClass("", "ProgressControl");
-    if (!PP || !LOC || !g_PCk) return false;
+    if (!PP || !LOC || !g_PCk) {
+        pmdata::formatMissingSandboxHooks(g_sandboxHooks, g_sandboxMissing, sizeof g_sandboxMissing);
+        LOG("ERROR: save sandbox unavailable (missing core classes PP=%d LOC=%d PC=%d)", PP != nullptr, LOC != nullptr,
+            g_PCk != nullptr);
+        return false;
+    }
     g_ppSetString = findMethod(PP, "SetString", 2);
 
-    o_setString = (SetStrFn)hookIcall(findMethod(PP, "TrySetSetString", 2),
-                                      "UnityEngine.PlayerPrefs::TrySetSetString(System.String,System.String)",
-                                      (void*)h_setString);
-    o_setInt = (SetIntFn)hookIcall(findMethod(PP, "TrySetInt", 2),
-                                   "UnityEngine.PlayerPrefs::TrySetInt(System.String,System.Int32)", (void*)h_setInt);
-    o_deleteKey = (DelKeyFn)hookIcall(findMethod(PP, "DeleteKey", 1), "UnityEngine.PlayerPrefs::DeleteKey(System.String)",
-                                      (void*)h_deleteKey);
-    o_deleteAll = (DelAllFn)hookIcall(findMethod(PP, "DeleteAll", 0), "UnityEngine.PlayerPrefs::DeleteAll()",
-                                      (void*)h_deleteAll);
+    hookIcall(findMethod(PP, "TrySetSetString", 2),
+              "UnityEngine.PlayerPrefs::TrySetSetString(System.String,System.String)",
+              (void*)h_setString, &o_setString);
+    hookIcall(findMethod(PP, "TrySetInt", 2),
+              "UnityEngine.PlayerPrefs::TrySetInt(System.String,System.Int32)", (void*)h_setInt, &o_setInt);
+    hookIcall(findMethod(PP, "DeleteKey", 1), "UnityEngine.PlayerPrefs::DeleteKey(System.String)",
+              (void*)h_deleteKey, &o_deleteKey);
+    hookIcall(findMethod(PP, "DeleteAll", 0), "UnityEngine.PlayerPrefs::DeleteAll()",
+              (void*)h_deleteAll, &o_deleteAll);
     // SetString carries every record/unlock write; without it the sandbox can't be trusted
     if (!o_setString) LOG("ERROR: save sandbox unavailable");
 
     R.locRatings = fieldOffset(LOC, "ratings");
     const MethodInfo* locStart = findMethod(LOC, "Start", 0);
-    if (locStart && R.locRatings >= 0) orig_LOC_Start = (ObjFn)hookMethod(locStart, (void*)hk_LOC_Start);
+    if (locStart && R.locRatings >= 0) hookMethod(locStart, (void*)hk_LOC_Start, &orig_LOC_Start);
 
     if (ASC) {
         R.ascAnimator = fieldOffset(ASC, "animator");
@@ -268,7 +311,18 @@ bool resultInstall() {
         R.ascTextDisplay = fieldOffset(ASC, "syncTextDisplay");
         R.ascResult = fieldOffset(ASC, "syncResult");
         const MethodInfo* ascStart = findMethod(ASC, "Start", 0);
-        if (ascStart) orig_ASC_Start = (VoidFn)hookMethod(ascStart, (void*)hk_ASC_Start);
+        if (ascStart) hookMethod(ascStart, (void*)hk_ASC_Start, &orig_ASC_Start);
     }
-    return o_setString != nullptr && orig_LOC_Start != nullptr;
+
+    g_sandboxHooks.setString = o_setString != nullptr;
+    g_sandboxHooks.setInt = o_setInt != nullptr;
+    g_sandboxHooks.deleteKey = o_deleteKey != nullptr;
+    g_sandboxHooks.deleteAll = o_deleteAll != nullptr;
+    g_sandboxHooks.locStart = orig_LOC_Start != nullptr;
+    g_sandboxHooks.ascStart = orig_ASC_Start != nullptr;
+    pmdata::formatMissingSandboxHooks(g_sandboxHooks, g_sandboxMissing, sizeof g_sandboxMissing);
+    bool ready = g_sandboxHooks.ready();
+    __atomic_store_n(&g_sandboxReady, ready, __ATOMIC_RELEASE);
+    if (!ready) LOG("ERROR: save sandbox incomplete, isolated modes disabled (missing: %s)", g_sandboxMissing);
+    return ready;
 }

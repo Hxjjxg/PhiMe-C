@@ -80,6 +80,7 @@ static uint32_t crc32_update(uint32_t crc, uint8_t byte) {
 #endif
 
 static const uint32_t kMaxInput = 16u * 1024 * 1024;
+static uint32_t g_vorbisMaxSeconds = 20;  // hit sounds; audioDecodeLongOgg lifts it for one call
 static uint16_t le16(const uint8_t* p) { return uint16_t(p[0] | (uint16_t(p[1]) << 8)); }
 static uint32_t le32(const uint8_t* p) { return le16(p) | (uint32_t(le16(p + 2)) << 16); }
 static uint64_t le64(const uint8_t* p) { return le32(p) | (uint64_t(le32(p + 4)) << 32); }
@@ -254,8 +255,8 @@ static bool decodeOgg(const uint8_t* data, uint32_t size, PcmAudio* out,
     }
     if (!ended || !frames)
         return fail(err, detail, cap, AUE_CORRUPT, "Missing Ogg end page or samples");
-    if (frames > uint64_t(rate) * 20)
-        return fail(err, detail, cap, AUE_TOO_LONG, "Vorbis exceeds 20 seconds");
+    if (frames > uint64_t(rate) * g_vorbisMaxSeconds)
+        return fail(err, detail, cap, AUE_TOO_LONG, "Vorbis too long");
     int code = 0;
     stb_vorbis* decoder = stb_vorbis_open_memory(data, int(size), &code, nullptr);
     if (!decoder)
@@ -417,6 +418,18 @@ bool audioDecode(const uint8_t* data, uint32_t size, PcmAudio* out,
     if (tag || (size >= 2 && data[0] == 0xff && (data[1] & 0xe0) == 0xe0))
         return decodeMp3(data, size, out, err, detail, detailCap);
     return fail(err, detail, detailCap, AUE_UNKNOWN_FORMAT, "Expected Ogg Vorbis, WAV, FLAC or MP3");
+}
+
+// our own embedded music (冰冰冰模式's result screen): Ogg Vorbis up to maxSeconds
+bool audioDecodeLongOgg(const uint8_t* data, uint32_t size, uint32_t maxSeconds, PcmAudio* out,
+                        AudioError* err, char* detail, int detailCap) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!out || !data || size < 4 || memcmp(data, "OggS", 4))
+        return fail(err, detail, detailCap, AUE_UNKNOWN_FORMAT, "Expected Ogg Vorbis");
+    g_vorbisMaxSeconds = maxSeconds;
+    bool ok = decodeOgg(data, size, out, err, detail, detailCap);
+    g_vorbisMaxSeconds = 20;
+    return ok;
 }
 
 void audioFree(PcmAudio* a) {

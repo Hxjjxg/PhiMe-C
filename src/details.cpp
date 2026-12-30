@@ -13,6 +13,7 @@
 // string (only when the game's string is that record's value), keep a small judgement line under it, and the
 // score / acc open the details card when tapped.
 #include "mod.h"
+#include "record_logic.h"
 
 using namespace il2cpp;
 using namespace unity;
@@ -61,18 +62,34 @@ static bool dataPath(char* out, int cap) {
     return true;
 }
 
-// growing text buffer
+// growing text buffer (latches any allocation / format error so callers never commit partial JSON)
 struct Buf {
     char* p = nullptr;
     int n = 0, cap = 0;
+    bool failed = false;
     bool grow(int more) {
-        if (n + more + 1 <= cap) return true;
+        if (failed) return false;
+        if (more < 0 || n > 0x3FFFFFFF - more - 1) {
+            failed = true;
+            return false;
+        }
+        int need = n + more + 1;
+        if (need <= cap) return true;
         int c = cap ? cap : 4096;
-        while (c < n + more + 1) c *= 2;
-        char* q = (char*)malloc(c);
-        if (!q) return false;
+        while (c < need) {
+            if (c > 0x3FFFFFFF / 2) {
+                c = need;
+                break;
+            }
+            c *= 2;
+        }
+        char* q = (char*)malloc((size_t)c);
+        if (!q) {
+            failed = true;
+            return false;
+        }
         if (p) {
-            memcpy(q, p, n);
+            memcpy(q, p, (size_t)n);
             free(p);
         }
         p = q;
@@ -80,18 +97,27 @@ struct Buf {
         return true;
     }
     void add(const char* s, int len) {
-        if (len <= 0 || !grow(len)) return;
-        memcpy(p + n, s, len);
+        if (failed) return;
+        if (len < 0) {
+            failed = true;
+            return;
+        }
+        if (len == 0 || !grow(len)) return;
+        memcpy(p + n, s, (size_t)len);
         n += len;
         p[n] = 0;
     }
     void addf(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+        if (failed) return;
         char tmp[512];
         __builtin_va_list ap;
         __builtin_va_start(ap, fmt);
         int len = vsnprintf(tmp, sizeof tmp, fmt, ap);
         __builtin_va_end(ap);
-        if (len >= (int)sizeof tmp) len = (int)sizeof tmp - 1;
+        if (len < 0 || len >= (int)sizeof tmp) {
+            failed = true;
+            return;
+        }
         add(tmp, len);
     }
     void addJsonString(const char* s) {
@@ -231,7 +257,9 @@ static bool jnum(JP& p, double* v) {
         while (ex-- > 0) x = neg ? x / 10 : x * 10;
     }
     p.s = s;
-    *v = sign * x;
+    double res = sign * x;
+    if (!pmdata::isFiniteDouble(res)) return false;
+    *v = res;
     return true;
 }
 static bool jskip(JP& p, int depth = 0) {
@@ -291,26 +319,61 @@ static bool parseDetail(JP& p, Detail* d) {
     }
 }
 
-static void detLoad() {
-    if (g_detLoaded) return;
-    g_detLoaded = true;
+static bool detReserve(int need) {
+    if (need <= g_detCap) return true;
+    int c = g_detCap ? g_detCap : 256;
+    while (c < need) c *= 2;
+    Detail* q = (Detail*)malloc(sizeof(Detail) * (size_t)c);
+    if (!q) return false;
+    if (g_det) {
+        memcpy(q, g_det, sizeof(Detail) * (size_t)g_detN);
+        free(g_det);
+    }
+    g_det = q;
+    g_detCap = c;
+    return true;
+}
+
+static bool detLoad() {
+    if (g_detLoaded) return true;
     char path[512];
-    if (!dataPath(path, sizeof path)) return;
+    if (!dataPath(path, sizeof path)) return false;
     int fd = open(path, 0);
     if (fd < 0) {
-        LOG("details: no %s yet", path);
-        return;
+        int err = pm_errno();
+        if (err == PM_ENOENT) {
+            g_detLoaded = true;
+            LOG("details: no %s yet", path);
+            return true;
+        }
+        PM_ONCE("details: records.json open failed (transient error), keeping retryable");
+        LOG("details: could not open %s (err %d), refusing overwrite", path, err);
+        return false;
     }
     Buf b;
     char tmp[4096];
+    bool readErr = false;
     for (;;) {
         ssize_t r = read(fd, tmp, sizeof tmp);
-        if (r <= 0) break;
+        if (r < 0) {
+            readErr = true;
+            break;
+        }
+        if (r == 0) break;
         b.add(tmp, (int)r);
+        if (b.failed) break;
     }
     close(fd);
+    if (readErr || b.failed) {
+        free(b.p);
+        PM_ONCE("details: records.json read failed, keeping file untouched");
+        LOG("details: %s read failed (%s), keeping file untouched", path, readErr ? "I/O error" : "out of memory");
+        return false;
+    }
     JP p{b.p, b.p + b.n};
-    bool ok = b.p && jlit(p, '{');
+    bool ok = b.p && jlit(p, '{'), oom = false;
+    Detail* parsed = nullptr;
+    int parsedN = 0, parsedCap = 0;
     if (ok && !jlit(p, '}'))
         for (;;) {
             char k[64];
@@ -332,13 +395,39 @@ static void detLoad() {
                             ok = false;
                             break;
                         }
-                        Detail* x = d.key[0] ? detFind(d.key, true) : nullptr;
-                        if (x) *x = d;
+                        if (d.key[0] && pmdata::validDetailCounts(d.score, d.acc, d.perfect, d.good, d.bad, d.miss,
+                                                                  d.early, d.late, d.maxCombo, d.critical, d.plays,
+                                                                  d.time)) {
+                            int idx = -1;
+                            for (int i = 0; i < parsedN; i++)
+                                if (strcmp(parsed[i].key, d.key) == 0) {
+                                    idx = i;
+                                    break;
+                                }
+                            if (idx < 0) {
+                                if (parsedN == parsedCap) {
+                                    int c = parsedCap ? parsedCap * 2 : 256;
+                                    Detail* q = (Detail*)malloc(sizeof(Detail) * (size_t)c);
+                                    if (!q) {
+                                        oom = true;
+                                        break;
+                                    }
+                                    if (parsed) {
+                                        memcpy(q, parsed, sizeof(Detail) * (size_t)parsedN);
+                                        free(parsed);
+                                    }
+                                    parsed = q;
+                                    parsedCap = c;
+                                }
+                                idx = parsedN++;
+                            }
+                            parsed[idx] = d;
+                        }
                         if (jlit(p, ',')) continue;
                         if (!jlit(p, '}')) ok = false;
                         break;
                     }
-                if (!ok) break;
+                if (!ok || oom) break;
             } else if (!jskip(p)) {
                 ok = false;
                 break;
@@ -348,6 +437,16 @@ static void detLoad() {
             break;
         }
     free(b.p);
+    if (oom) {
+        free(parsed);
+        LOG("details: out of memory while loading %s, keeping file untouched", path);
+        return false;
+    }
+    free(g_det);
+    g_det = parsed;
+    g_detN = parsedN;
+    g_detCap = parsedCap;
+    g_detLoaded = true;
     g_detVersion++;
     if (!ok) {
         // keep the broken file for a look, the next save writes a fresh one (with what could be read)
@@ -355,9 +454,10 @@ static void detLoad() {
         snprintf(bad, sizeof bad, "%s.bad", path);
         rename(path, bad);
         LOG("details: %s could not be read completely (%d records kept), moved to .bad", path, g_detN);
-        return;
+        return true;
     }
     LOG("details: %d records from %s", g_detN, path);
+    return true;
 }
 
 static void makeKey(char* out, int cap, const char* id, const char* lv, bool course);
@@ -380,14 +480,29 @@ static void writeRecords(Buf& b) {
 
 // write `b` to `path` through a temporary file (a crash mid-write never leaves half a file)
 static bool writeFileAtomic(const char* path, Buf& b) {
+    if (b.failed || !b.p) {
+        free(b.p);
+        b.p = nullptr;
+        LOG("details: buffer build failed, keeping existing %s", path);
+        return false;
+    }
     char tmp[560];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     bool ok = false;
     int fd = open(tmp, PM_O_REPLACE, 0660);
-    if (fd >= 0 && b.p) {
-        ssize_t w = write(fd, b.p, b.n);
-        close(fd);
-        ok = w == b.n && rename(tmp, path) == 0;
+    if (fd >= 0) {
+        ok = true;
+        for (int off = 0; off < b.n;) {
+            ssize_t w = write(fd, b.p + off, (size_t)(b.n - off));
+            if (w <= 0) {
+                ok = false;
+                break;
+            }
+            off += (int)w;
+        }
+        if (close(fd) != 0) ok = false;
+        if (ok) ok = rename(tmp, path) == 0;
+        if (!ok) unlink(tmp);
     }
     free(b.p);
     b.p = nullptr;
@@ -395,15 +510,26 @@ static bool writeFileAtomic(const char* path, Buf& b) {
     return ok;
 }
 
+static bool g_detDirty = false;
+
 static bool detSave() {
+    if (!g_detLoaded) {
+        PM_ONCE("details: refusing to save before records loaded");
+        return false;
+    }
     char path[512];
-    if (!dataPath(path, sizeof path)) return false;
+    if (!dataPath(path, sizeof path)) {
+        g_detDirty = true;
+        return false;
+    }
     Buf b;
     b.addf("{\n  \"version\": 1,\n  \"about\": \"PhiMe: judgement counts of the best play of each chart on this "
            "device. Scores and accuracy themselves live in the game save.\",");
     writeRecords(b);
     b.addf("\n}\n");
-    return writeFileAtomic(path, b);
+    bool ok = writeFileAtomic(path, b);
+    g_detDirty = !ok;
+    return ok;
 }
 
 // a is a better play than b: the higher accuracy, then more Criticals, then the higher score (the judgements kept are
@@ -433,7 +559,11 @@ static void courseOne(const char* id, const char* lv, void* u) {
 }
 
 bool detailsExportFile(const char* path, int* records, int* course) {
-    detLoad();
+    *records = *course = 0;
+    if (!detLoad()) {
+        LOG("details: export aborted, local records unreadable");
+        return false;
+    }
     Buf b;
     b.addf("{\n  \"format\": \"PhiMe\",\n  \"version\": 1,\n  \"exported\": %lld,\n  \"about\": \"PhiMe save: judgement "
            "counts of the best play of each chart (records) and course-mode records (course).\",",
@@ -448,22 +578,53 @@ bool detailsExportFile(const char* path, int* records, int* course) {
     return writeFileAtomic(path, b);
 }
 
-// merges: every chart keeps the better play (and the larger play count); course records keep each best
+struct CourseImp {
+    char id[160];
+    char lv[32];
+    int score;
+    float acc;
+    bool fc;
+};
+
+// merges: every chart keeps the better play (and the larger play count); course records keep each best.
+// Parsed and validated completely into temporary tables before touching local records or PlayerPrefs.
 bool detailsImportFile(const char* path, int* records, int* course) {
     *records = *course = 0;
-    detLoad();
+    if (!detLoad()) {
+        LOG("details: import aborted, local records unreadable");
+        return false;
+    }
     int fd = open(path, 0);
     if (fd < 0) return false;
     Buf b;
     char tmp[4096];
+    bool readErr = false;
     for (;;) {
         ssize_t r = read(fd, tmp, sizeof tmp);
-        if (r <= 0) break;
+        if (r < 0) {
+            readErr = true;
+            break;
+        }
+        if (r == 0) break;
         b.add(tmp, (int)r);
+        if (b.failed) break;
     }
     close(fd);
+    if (readErr || b.failed || !b.p) {
+        free(b.p);
+        LOG("details: import of %s aborted (%s), local records untouched", path,
+            readErr ? "read error" : b.failed ? "out of memory" : "empty");
+        return false;
+    }
+
+    Detail* tmpRecs = nullptr;
+    int tmpRecN = 0, tmpRecCap = 0;
+    CourseImp* tmpCourses = nullptr;
+    int tmpCourseN = 0, tmpCourseCap = 0;
+    const char* failWhy = "malformed JSON";
+
     JP p{b.p, b.p + b.n};
-    bool ok = b.p && jlit(p, '{'), course_ = false;
+    bool ok = jlit(p, '{');
     if (ok && !jlit(p, '}'))
         for (;;) {
             char k[64];
@@ -472,8 +633,8 @@ bool detailsImportFile(const char* path, int* records, int* course) {
                 break;
             }
             bool isRec = strcmp(k, "records") == 0;
-            course_ = strcmp(k, "course") == 0;
-            if (isRec || course_) {
+            bool isCourse = strcmp(k, "course") == 0;
+            if (isRec || isCourse) {
                 if (!jlit(p, '{')) {
                     ok = false;
                     break;
@@ -487,23 +648,62 @@ bool detailsImportFile(const char* path, int* records, int* course) {
                             ok = false;
                             break;
                         }
-                        if (isRec && d.key[0]) {
-                            Detail* x = detFind(d.key, false);
-                            int plays = x && x->plays > d.plays ? x->plays : d.plays;
-                            if (!x) x = detFind(d.key, true);
-                            if (x && (x->score == 0 && x->perfect == 0 ? true : better(d, *x))) *x = d;
-                            if (x) x->plays = plays;
-                            (*records)++;
-                        } else if (d.key[0]) {
+                        if (isRec) {
+                            if (!d.key[0] || !pmdata::validDetailCounts(d.score, d.acc, d.perfect, d.good, d.bad,
+                                                                        d.miss, d.early, d.late, d.maxCombo, d.critical,
+                                                                        d.plays, d.time)) {
+                                failWhy = "invalid record values";
+                                ok = false;
+                                break;
+                            }
+                            if (tmpRecN == tmpRecCap) {
+                                int c = tmpRecCap ? tmpRecCap * 2 : 64;
+                                Detail* q = (Detail*)malloc(sizeof(Detail) * (size_t)c);
+                                if (!q) {
+                                    failWhy = "out of memory";
+                                    ok = false;
+                                    break;
+                                }
+                                if (tmpRecs) {
+                                    memcpy(q, tmpRecs, sizeof(Detail) * (size_t)tmpRecN);
+                                    free(tmpRecs);
+                                }
+                                tmpRecs = q;
+                                tmpRecCap = c;
+                            }
+                            tmpRecs[tmpRecN++] = d;
+                        } else {
                             // "<id>|<level>": the level is after the last '|'
                             char* bar = nullptr;
                             for (char* q = d.key; *q; q++)
                                 if (*q == '|') bar = q;
-                            if (bar) {
-                                *bar = 0;
-                                courseRecMerge(d.key, bar + 1, d.score, (float)d.acc, d.fc);
-                                (*course)++;
+                            if (!bar || bar == d.key || !bar[1] || !pmdata::validScoreAndAcc(d.score, d.acc)) {
+                                failWhy = "invalid course record values";
+                                ok = false;
+                                break;
                             }
+                            *bar = 0;
+                            if (tmpCourseN == tmpCourseCap) {
+                                int c = tmpCourseCap ? tmpCourseCap * 2 : 64;
+                                CourseImp* q = (CourseImp*)malloc(sizeof(CourseImp) * (size_t)c);
+                                if (!q) {
+                                    failWhy = "out of memory";
+                                    ok = false;
+                                    break;
+                                }
+                                if (tmpCourses) {
+                                    memcpy(q, tmpCourses, sizeof(CourseImp) * (size_t)tmpCourseN);
+                                    free(tmpCourses);
+                                }
+                                tmpCourses = q;
+                                tmpCourseCap = c;
+                            }
+                            CourseImp& ci = tmpCourses[tmpCourseN++];
+                            snprintf(ci.id, sizeof ci.id, "%s", d.key);
+                            snprintf(ci.lv, sizeof ci.lv, "%s", bar + 1);
+                            ci.score = d.score;
+                            ci.acc = (float)d.acc;
+                            ci.fc = d.fc;
                         }
                         if (jlit(p, ',')) continue;
                         if (!jlit(p, '}')) ok = false;
@@ -518,12 +718,60 @@ bool detailsImportFile(const char* path, int* records, int* course) {
             if (!jlit(p, '}')) ok = false;
             break;
         }
+    if (ok) {
+        jws(p);
+        if (p.s != p.e) {
+            failWhy = "trailing data";
+            ok = false;
+        }
+    }
     free(b.p);
+
+    if (ok && tmpRecN > 0 && !detReserve(g_detN + tmpRecN)) {
+        failWhy = "out of memory";
+        ok = false;
+    }
+
+    if (!ok) {
+        free(tmpRecs);
+        free(tmpCourses);
+        LOG("details: import of %s rejected (%s), local records untouched", path, failWhy);
+        return false;
+    }
+
+    int mergedRecs = 0, mergedCourse = 0;
+    for (int i = 0; i < tmpRecN; i++) {
+        const Detail& d = tmpRecs[i];
+        Detail* x = detFind(d.key, false);
+        int plays = x && x->plays > d.plays ? x->plays : d.plays;
+        if (!x) x = detFind(d.key, true);
+        if (x && (x->score == 0 && x->perfect == 0 ? true : better(d, *x))) *x = d;
+        if (x) x->plays = plays;
+        mergedRecs++;
+    }
+    bool allCourseMerged = true;
+    for (int i = 0; i < tmpCourseN; i++) {
+        const CourseImp& ci = tmpCourses[i];
+        if (courseRecMerge(ci.id, ci.lv, ci.score, ci.acc, ci.fc)) mergedCourse++;
+        else allCourseMerged = false;
+    }
+    free(tmpRecs);
+    free(tmpCourses);
     g_detVersion++;
-    if (*records) detSave();
-    if (*course) prefSave();
-    LOG("details: imported %s: %d records, %d course records%s", path, *records, *course, ok ? "" : " (file cut short)");
-    return ok || *records || *course;
+    bool detSaved = (mergedRecs == 0) || detSave();
+    bool courseSaved = (mergedCourse == 0) ? allCourseMerged : (courseRecFlush() && allCourseMerged);
+    pmdata::ImportCommitOutcome out = pmdata::evaluateImportCommit(mergedRecs, detSaved, mergedCourse, courseSaved);
+    *records = out.persistedRecords;
+    *course = out.persistedCourse;
+    if (!out.ok) {
+        PM_ONCE("details: import persistence failed for one or more sections; data kept for retry");
+        LOG("details: import %s partially/not persisted: details %d/%d (saved=%d), course %d/%d (saved=%d)", path,
+            out.persistedRecords, mergedRecs, detSaved ? 1 : 0, out.persistedCourse, mergedCourse,
+            courseSaved ? 1 : 0);
+        return false;
+    }
+    LOG("details: imported %s: %d records, %d course records", path, *records, *course);
+    return true;
 }
 
 static void makeKey(char* out, int cap, const char* id, const char* lv, bool course) {
@@ -672,14 +920,18 @@ static bool takeResult(Obj* loc, bool lastTry) {
         LOG("details: %s %s result has no judgements, not kept", id, lv);
         return true;
     }
-    detLoad();
+    if (!detLoad()) {
+        LOG("details: local records unreadable, refusing to overwrite with result");
+        return true;
+    }
     char key[224];
     makeKey(key, sizeof key, id, lv, g_resCourse);
     Detail* d = detFind(key, false);
     // kept only when its accuracy is the best yet: better than our kept play AND than the save's record from before
     // this play (a better play may never have been seen here: played before PhiMe, or on another device)
-    float bestAcc = d ? d->acc : -1, saveAcc = -1;
-    if (resAccOldBest(&saveAcc) && saveAcc > bestAcc) bestAcc = saveAcc;
+    double bestAcc = d ? d->acc : -1.0;
+    float saveAcc = -1;
+    if (resAccOldBest(&saveAcc) && (double)saveAcc > bestAcc) bestAcc = (double)saveAcc;
     bool better = pl.acc > bestAcc + 1e-6 ||
                   (pl.acc > bestAcc - 1e-6 &&
                    (!d || pl.critical > d->critical || (pl.critical == d->critical && pl.score > d->score)));
@@ -724,8 +976,11 @@ bool detailsResultPending() { return g_resPending; }
 void detailsResultStart(Obj* loc) {
     g_resLoc.clear();
     g_resPending = false;
-    // autoplay / practice runs are never results of yours; the game's own challenge uses other windows
-    if (!D.ok || autoplayLevelActive() || g_cfg.practice || gameChallengeLevel()) return;
+    // autoplay / practice runs are never results of yours (nor a replay of one: 1.6.4 counted it as a play); the game's
+    // own challenge uses other windows. (result.cpp calls this before replayResultStart ends the replay state.)
+    if (!D.ok || autoplayLevelActive() || g_cfg.practice || replayLevelActive() || gameChallengeLevel() ||
+        aprilfoolLevelActive())
+        return;
     g_resLoc.set(loc);
     g_resPending = true;
     g_resCourse = courseLevelActive();
@@ -1259,6 +1514,9 @@ void detailsSongSelect(Obj* ss) {
     if (!D.ssOk) return;
     configLoad();
     detLoad();
+    if (g_detDirty) {
+        if (detSave()) LOG("details: retried pending records save succeeded");
+    }
     Obj* old = (Obj*)g_ui.get();
     if (alive(old) && ss != g_ss.get()) destroy(gameObject(old));
     if (ss == g_ss.get() && g_ssBuilt && alive(old)) return;  // the same screen again (course toggle)

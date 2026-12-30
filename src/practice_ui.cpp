@@ -34,11 +34,7 @@ static float g_previewedT = -1;
 
 bool editorIsOpen() { return g_open; }
 
-// ---------- geometry (canvas units, origin at screen centre) ----------
-static float canvasW() {
-    Vec2 s = screenSize();
-    return s.y > 0 ? s.x * canvasH() / s.y : 1920;
-}
+// ---------- geometry (canvas units, origin at screen centre; canvasW() is unity.cpp's) ----------
 static float sheetTop() { return -canvasH() / 2 + kMargin + kSheetH; }
 static float tlLeft() { return -g_S / 2 + 40; }
 static float tlY() { return sheetTop() - kRowTl; }
@@ -57,11 +53,11 @@ static void fmtTime(char* out, int cap, float t) {
 }
 
 // ---------- painting ----------
-static void paintSwitch(Handle& track, Handle& knob, bool on) {
+static void paintSwitch(Handle& track, Handle& knob, bool on, bool snap = false) {
     Obj* tr = (Obj*)track.get();
     Obj* kn = (Obj*)knob.get();
     if (!alive(tr) || !alive(kn)) return;
-    setColor(tr, rgb(on ? C_CLAY : C_TRACK_OFF));
+    uiTint(tr, rgb(on ? C_CLAY : C_TRACK_OFF), snap);  // (the colour changes with the slide)
     uiGlide(rt(kn), Vec2{on ? 15.f : -15.f, 0});  // slides over (the first paint puts it there)
 }
 
@@ -420,7 +416,7 @@ static void switchRow(Obj* sheet, float x, float y, const char* label, Handle& t
     shadow(kn, Color{0, 0, 0, 0.12f}, Vec2{0, -1});
     track.set(tr);
     knob.set(kn);
-    paintSwitch(track, knob, on);
+    paintSwitch(track, knob, on, true);
     addTap(tr, sheetToCanvas(0, Vec2{x + 110, y}), Vec2{220, 60}, cb, nullptr);
 }
 

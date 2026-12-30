@@ -49,6 +49,7 @@ public final class Cloud implements Runnable {
                      OP_LOGOUT = 5, OP_LANG = 6, OP_LOGIN = 7;
     static final long MAX_ZIP = 16L << 20;
 
+    static final Object TOKEN_LOCK = new Object();  // serialises job generation (`current`) and PhiMeCloud.txt writes/deletes
     static volatile int current;  // the running job; anything else = cancelled
     static volatile boolean en;   // English messages (the mod's language, set with OP_LANG)
 
@@ -94,7 +95,9 @@ public final class Cloud implements Runnable {
                     });
                     break;
                 case OP_CANCEL:
-                    if (current == id) current = 0;
+                    synchronized (TOKEN_LOCK) {
+                        if (id == 0 || current == id) current = 0;
+                    }
                     break;
                 case OP_OPEN_TAPTAP:
                 case OP_OPEN_BROWSER:
@@ -105,7 +108,10 @@ public final class Cloud implements Runnable {
                     });
                     break;
                 case OP_LOGOUT:
-                    new File(a.getFilesDir(), "PhiMeCloud.txt").delete();
+                    synchronized (TOKEN_LOCK) {
+                        current = 0;
+                        new File(a.getFilesDir(), "PhiMeCloud.txt").delete();
+                    }
                     break;
                 case OP_LANG:
                     en = "en".equals(arg);
@@ -117,8 +123,10 @@ public final class Cloud implements Runnable {
     }
 
     static void begin(Activity a, int id, String zipPath, String pasted, boolean loginOnly) {
-        current = id;
-        qrLink = null;
+        synchronized (TOKEN_LOCK) {
+            current = id;
+            qrLink = null;
+        }
         Thread t = new Thread(new Cloud(a, id, zipPath, pasted, loginOnly), "PhiMeCloud");
         t.setDaemon(true);
         t.start();
@@ -159,6 +167,7 @@ public final class Cloud implements Runnable {
     static void open(Activity a, int id, boolean taptap) {
         String link = qrLink;
         if (link == null) return;
+        Guided.leave(a);  // pinning would block TapTap / the browser
         if (taptap) {
             try {
                 Intent it = new Intent("android.intent.action.VIEW", Uri.parse(link));
@@ -250,7 +259,9 @@ public final class Cloud implements Runnable {
         } catch (Throwable e) {
             if (current == id) send(id, -1, null, t("网络出错了：", "Network error: ") + e);
         } finally {
-            if (current == id) current = 0;
+            synchronized (TOKEN_LOCK) {
+                if (current == id) current = 0;
+            }
         }
     }
 
@@ -422,14 +433,20 @@ public final class Cloud implements Runnable {
     }
 
     String loadToken() {
-        String t = readText(store("PhiMeCloud.txt"));
-        return t != null && t.length() >= 20 ? t : null;
+        synchronized (TOKEN_LOCK) {
+            check();
+            String t = readText(store("PhiMeCloud.txt"));
+            return t != null && t.length() >= 20 ? t : null;
+        }
     }
 
     void saveToken(String t) {
-        File f = store("PhiMeCloud.txt");
-        if (t == null) f.delete();
-        else writeText(f, t);
+        synchronized (TOKEN_LOCK) {
+            check();
+            File f = store("PhiMeCloud.txt");
+            if (t == null) f.delete();
+            else writeText(f, t);
+        }
     }
 
     String deviceId() {

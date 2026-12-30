@@ -452,7 +452,12 @@ static void reseed(float t, float from, float to, bool late = false) {
                 Obj* note = notes[i];
                 if (!note) continue;
                 float rt = fld<float>(note, P.noteTime);
-                if (rt < from) continue;
+                if (g_prac.replay) {
+                    int pend = replayNotePending(note, from);
+                    if (pend == 0 || (pend < 0 && rt < from)) continue;
+                } else {
+                    if (rt < from) continue;
+                }
                 if (rt > to) {
                     if (!lookAhead) continue;
                     bool seen;
@@ -578,8 +583,18 @@ typedef bool (*MoveNextFn)(Obj*, const MethodInfo*);
 static MoveNextFn orig_LevelOverNext;
 static bool g_overBlocked = false;
 static int g_liOver = -1, g_pcLevelInfo = -1;
+static bool g_levelPractice = false;  // this level started as a practice / replay level
+static int g_overBlocks = 0;          // times the game tried to end it
+bool practiceLevelNow() { return g_levelPractice; }
+// one line per result screen: a report of "practice went to the result screen" could not be checked from the log
+void practiceResultDiag() {
+    LOG("result: this level was practice %d (state %d, replay %d), practice switch now %d, ends blocked %d",
+        g_levelPractice, (int)g_prac.st, g_prac.replay, g_cfg.practice, g_overBlocks);
+    if (g_levelPractice) LOG("practice: RESULT SCREEN REACHED from a practice level");
+}
 static bool hk_LevelOverNext(Obj* self, const MethodInfo* m) {
     if (!courseClean() && g_prac.st != PR_OFF && alive((Obj*)g_pc.get())) {
+        g_overBlocks++;
         static int logged = 0;
         if (logged++ < 3) LOG("practice: the game tried to end the level (chart time %.2f), result screen blocked",
                                 fld<float>((Obj*)g_pc.get(), P.pcNow));
@@ -752,14 +767,18 @@ void practiceRestartLevel() {
 // GameInformation.turnToScene "Loading" + nextScene "ChapterSelector"; else Pause.StartNextScene's coroutine, which
 // only sets turnToScene "Loading" (nextScene stays what the song select set); then LoadScene("TurnToScene").
 // (1.6.66 started that coroutine on the hidden pause bar: StartCoroutine threw NullReferenceException every time.)
-bool practiceLeaveLevel() {
-    Obj* pc = (Obj*)g_pc.get();
+bool practiceLeaveLevelWith(Obj* pcOverride) {
+    Obj* pc = alive(pcOverride) ? pcOverride : (Obj*)g_pc.get();
+    if (!alive(pc)) {
+        static Il2CppClass* PC = findClass("", "ProgressControl");
+        if (PC) pc = findObjectOfType(PC);
+    }
     if (!alive(pc)) {
         LOG("practice: cannot leave the level (no ProgressControl)");
         return false;
     }
     bool backChap = false;
-    Obj* bar = pauseBar();
+    Obj* bar = P.pcPauseBar >= 0 ? fld<Obj*>(pc, P.pcPauseBar) : pauseBar();
     static Il2CppClass* MB = findClass("UnityEngine", "MonoBehaviour");
     Il2CppArray* cs = alive(bar) && MB ? componentsInChildren(
         !strcmp(il2cpp_class_get_name(il2cpp_object_get_class(bar)), "GameObject") ? bar : gameObject(bar), MB) : nullptr;
@@ -785,12 +804,26 @@ bool practiceLeaveLevel() {
     g_leaving = true;
     resumeAbort();
     flowRestore();
+    // Pause.StartNextScene (asm) destroys GameInformation._main.background (the level's background, kept across
+    // scenes) and clears the field before loading TurnToScene; without it song select kept this song's art
+    static FieldInfo* fMain = GI ? il2cpp_class_get_field_from_name(GI, "_main") : nullptr;
+    static int offBg = GI ? fieldOffset(GI, "background") : -1;
+    Obj* gi = nullptr;
+    if (fMain) il2cpp_field_static_get_value(fMain, &gi);
+    if (gi && offBg >= 0) {
+        Obj* bg = fld<Obj*>(gi, offBg);
+        if (alive(bg)) destroy(bg);
+        fld<Obj*>(gi, offBg) = nullptr;
+        LOG("practice: 退出: level background %s", bg ? "destroyed" : "was already gone");
+    }
     if (fTurn) il2cpp_field_static_set_value(fTurn, str("Loading"));
     if (backChap && fNext) il2cpp_field_static_set_value(fNext, str("ChapterSelector"));
     if (loadSceneWatched("TurnToScene")) return true;
     g_leaving = false;
     return false;
 }
+
+bool practiceLeaveLevel() { return practiceLeaveLevelWith(nullptr); }
 
 void practicePauseToLeave() {
     Obj* pc = (Obj*)g_pc.get();
@@ -1183,9 +1216,13 @@ void practiceLevelStart(Obj* pc) {
     // the last level's length must not open the editor before this song's clip is read (it kept the old timeline
     // and end points); the section itself is kept by refreshSong when the song is the same
     g_prac.songLen = 0;
-    g_prac.replay = replayLevelActive() && !gameChallengeLevel() && !courseClean();
+    g_prac.replay = sandboxReady() && replayLevelActive() && !gameChallengeLevel() && !courseClean();
+    g_levelPractice = false;
+    g_overBlocks = 0;
     // (the hide bar preview runs as a practice loop; the game's own course mode never practises)
-    if ((!g_cfg.practice || gameChallengeLevel() || courseClean()) && !maskPreviewPending() && !g_prac.replay) return;
+    if (!sandboxReady() || ((!g_cfg.practice || gameChallengeLevel() || courseClean()) && !maskPreviewPending() && !g_prac.replay))
+        return;
+    g_levelPractice = true;
     Obj* aas = fld<Obj*>(pc, P.pcAas);
     if (!alive(aas)) {
         LOG("practice: music player not found");
@@ -1247,7 +1284,7 @@ struct SongBtn {
     void (*toggle)();
     const char* name;
 };
-static SongBtn g_sb[3];
+static SongBtn g_sb[4];
 static Handle g_ss, g_mirrorTr, g_btnRow;
 static float g_rowDx = 0, g_rowDy = 0;  // world offset of the row from the Mirror button
 static struct {
@@ -1266,11 +1303,26 @@ static bool getMirror() {
 static void toggleMirror() { invokeSafe(MIR.toggleMirror, g_ss.get()); }
 static bool getPractice() { return g_cfg.practice; }
 static void togglePractice() {
+    if (!g_cfg.practice && !sandboxReady()) {
+        LOG("song select: refused enabling practice: save sandbox unavailable (%s)", sandboxMissingHooks());
+        sandboxRefuseDialog(T("练习模式", "Practice mode"));
+        return;
+    }
     g_cfg.practice = !g_cfg.practice;
     configSave();
 }
+// 收藏 (favorite.cpp): the song shown in / out of 收藏夹; it follows the song as the list scrolls
+static char g_favId[96];
+static bool g_favAllowed = false;
+static bool getFavorite() { return g_favAllowed && favoriteHas(g_favId); }
+static void toggleFavorite() { favoriteToggle((Obj*)g_ss.get()); }
 static bool getAuto() { return g_cfg.autoplay; }
 static void toggleAuto() {
+    if (!g_cfg.autoplay && !sandboxReady()) {
+        LOG("song select: refused enabling autoplay: save sandbox unavailable (%s)", sandboxMissingHooks());
+        sandboxRefuseDialog(T("自动游玩", "Autoplay"));
+        return;
+    }
     g_cfg.autoplay = !g_cfg.autoplay;
     configSave();
 }
@@ -1280,14 +1332,16 @@ static bool isGameObject(Obj* o) {
 }
 static Obj* asGo(Obj* o) { return !alive(o) ? nullptr : (isGameObject(o) ? o : gameObject(o)); }
 
-static void paintSongBtn(SongBtn& b) {
+// on / off: the pill turns Claude orange (or back to glass) over a moment; snap = the first paint
+static void paintSongBtn(SongBtn& b, bool snap = false) {
     bool on = b.get && b.get();
     Obj* br = (Obj*)b.border.get();
     Obj* fl = (Obj*)b.fill.get();
     Obj* lb = (Obj*)b.label.get();
-    if (alive(br)) setColor(br, on ? rgb(kClay) : kHairline);
-    if (alive(fl)) setColor(fl, on ? rgb(kClay) : kGlass);
-    if (alive(lb)) setColor(lb, rgb(on ? 0xFFFFFF : kLight));
+    if (alive(br)) uiTint(br, on ? rgb(kClay) : kHairline, snap);
+    if (alive(fl)) uiTint(fl, on ? rgb(kClay) : kGlass, snap);
+    bool dim = b.name && !strcmp(b.name, "favorite") && !g_favAllowed;  // (a song that cannot be a favorite)
+    if (alive(lb)) uiTint(lb, rgb(on ? 0xFFFFFF : kLight, dim ? 0.35f : 1.f), snap);
 }
 
 void songButtonsRepaint() {
@@ -1298,6 +1352,7 @@ void songButtonsRepaint() {
 static const char* songBtnLabel(const char* name) {
     if (!strcmp(name, "mirror")) return T("镜像", "Mirror");
     if (!strcmp(name, "practice")) return T("练习", "Practice");
+    if (!strcmp(name, "favorite")) return T("收藏", "Favorite");
     return T("自动", "Auto");
 }
 static Handle g_entry, g_entryFill, g_entryLabel, g_entryClawd, g_segLabelH[2], g_segTrack;
@@ -1425,11 +1480,11 @@ static Handle g_segThumb, g_segLabel[2];
 static float g_segX = 0, g_segHalf = 0;  // thumb x now, and its target distance from the centre
 
 static float segTarget() { return g_cfg.course ? g_segHalf : -g_segHalf; }
-static void paintModeSeg() {
+static void paintModeSeg(bool snap = false) {  // (the labels change colour as the thumb slides over)
     for (int i = 0; i < 2; i++) {
         Obj* l = (Obj*)g_segLabel[i].get();
         bool on = (i == 1) == g_cfg.course;
-        if (alive(l)) setColor(l, rgb(on ? kInk : kDim));
+        if (alive(l)) uiTint(l, rgb(on ? kInk : kDim), snap);
     }
 }
 // the language changed while song select is up: every label again, in the new language and font
@@ -1448,6 +1503,11 @@ void songButtonsRelabel() {
 static void onModeSeg(void* user) {
     bool course = user != nullptr;
     if (course == g_cfg.course) return;
+    if (course && !sandboxReady()) {
+        LOG("song select: refused enabling course mode: save sandbox unavailable (%s)", sandboxMissingHooks());
+        sandboxRefuseDialog(T("课题模式", "Course mode"));
+        return;
+    }
     g_cfg.course = course;
     configSave();
     paintModeSeg();
@@ -1522,9 +1582,27 @@ static void dockRetry() {
     }
 }
 
+// the 收藏 switch shows the song in view (checked every few frames: the list scrolls under it)
+static int g_favTick = 0;
+static void favoriteFollow() {
+    if (++g_favTick % 6) return;
+    for (SongBtn& b : g_sb) {
+        if (!b.name || strcmp(b.name, "favorite") || !alive((Obj*)b.border.get())) continue;
+        char id[96];
+        bool allowed = false;
+        favoriteSongNow((Obj*)g_ss.get(), id, sizeof id, &allowed);
+        if (!strcmp(id, g_favId) && allowed == g_favAllowed) return;
+        snprintf(g_favId, sizeof g_favId, "%s", id);
+        g_favAllowed = allowed;
+        paintSongBtn(b);
+        return;
+    }
+}
+
 static void toggleFrame(void*) {
     blockSongSelectInput();
     dockRetry();
+    favoriteFollow();
     challengeSongSelectFrame();
     detailsSongSelectHide(courseClean());  // the game's course mode: none of ours on screen
     if (g_btnRow.h) {  // the game's course mode puts its 1st / 2nd / 3rd bar where the dock is: hide the dock there
@@ -1555,9 +1633,17 @@ static Obj* glassBox(Obj* parent, const char* name, Vec2 pos, Vec2 size, Color b
 }
 
 static void hk_SS_Start(Obj* self, const MethodInfo* m) {
+    favoriteSongSelectBefore();       // 收藏夹: its chapter made again from the marks
+    aprilfoolSongSelectBefore(self);  // 愚人节曲包: our lists in place, the SP slot chosen
     orig_SS_Start(self, m);
+    aprilfoolSongSelect(self);  // ... and our records in the list
     g_inputBlocked = false;  // a new song select: its flag starts clear
     configLoad();
+    if (!sandboxReady()) {
+        g_cfg.autoplay = false;
+        g_cfg.practice = false;
+        g_cfg.course = false;
+    }
     replaySongSelect();  // a replay level's 重开 stays a replay only until song select
     g_ss.set(self);
     courseSongSelect(self);  // course mode on: song select shows the course records
@@ -1631,6 +1717,9 @@ static void hk_SS_Start(Obj* self, const MethodInfo* m) {
     if (mirrorAvailable && MIR.toggleMirror) def(getMirror, toggleMirror, "mirror");
     def(getPractice, togglePractice, "practice");
     def(getAuto, toggleAuto, "autoplay");
+    g_favId[0] = 0;
+    g_favAllowed = false;
+    if (favoriteDockAvailable()) def(getFavorite, toggleFavorite, "favorite");  // (所有歌曲 unlocked, official chapters)
     g_rowBh = bh;
     g_nToggles = n;
     float bw = dockBw();
@@ -1650,7 +1739,7 @@ static void hk_SS_Start(Obj* self, const MethodInfo* m) {
         b.fill.set(fill);
         b.label.set(lb);
         onClick(gameObject(border), border, onSongBtn, &b);
-        paintSongBtn(b);
+        paintSongBtn(b, true);
     }
     // 普通 | 课题
     float segW = dockSegW(), pad = bh * 0.09f;
@@ -1674,7 +1763,7 @@ static void hk_SS_Start(Obj* self, const MethodInfo* m) {
                          Vec2{tw, bh}, 0, true);
         onClick(gameObject(hit), nullptr, onModeSeg, i ? (void*)1 : nullptr);
     }
-    paintModeSeg();
+    paintModeSeg(true);
     // the PhiMe entry: Claude-orange border, Clawd + label
     Obj* entryFill;
     Obj* entry = glassBox(row, "PhiMeEntry", Vec2{0, 0}, Vec2{bh * 4, bh}, rgb(kClay), kGlass, &entryFill);
@@ -1796,7 +1885,6 @@ bool practiceInstall() {
     {
         Il2CppClass* LO = findNestedPrefix(PC, "<LevelOver>d__");
         const MethodInfo* next = LO ? findMethod(LO, "MoveNext", 0) : nullptr;
-        if (next) orig_LevelOverNext = (MoveNextFn)hookMethod(next, (void*)hk_LevelOverNext);
         Il2CppClass* LI = findClass("", "LevelInformation");
         g_pcLevelInfo = fieldOffset(PC, "levelInformation");
         g_liOver = LI ? fieldOffset(LI, "levelOver") : -1;
@@ -1816,6 +1904,7 @@ bool practiceInstall() {
             g_evStride = g_evValueType ? il2cpp_class_instance_size(SE) - (int)sizeof(Il2CppObject) : 8;
             if (g_evValue < 0) g_evFloor = -1;
         }
+        if (next) hookMethod(next, (void*)hk_LevelOverNext, &orig_LevelOverNext);
         LOG("practice: flow speed %s (SpeedEvent %s)", flowReady() ? "on (chart scaling)" : "OFF (chart fields missing)",
             SE ? (g_evValueType ? "struct" : "class") : "missing");
         LOG("practice: result screen guard %s (levelOver flag %s)", orig_LevelOverNext ? "on" : "MISSING",
@@ -1839,15 +1928,15 @@ bool practiceInstall() {
         if (v < 0) return false;
     if (!P.pcPlay || !P.aasSeek || !P.jlCreate) return false;
 
-    orig_AAS_Update = (VoidFn)hookMethod(findMethod(AAS, "Update", 0), (void*)hk_AAS_Update);
+    hookMethod(findMethod(AAS, "Update", 0), (void*)hk_AAS_Update, &orig_AAS_Update);
     if (Score && P.scoreCombo >= 0 && P.scComboLabel >= 0 && P.scComboNum >= 0)
-        orig_SC_Update = (VoidFn)hookMethod(findMethod(Score, "Update", 0), (void*)hk_SC_Update);
+        hookMethod(findMethod(Score, "Update", 0), (void*)hk_SC_Update, &orig_SC_Update);
     if (P.FilterTrigger) {
         const MethodInfo* f = findMethod(P.FilterTrigger, "OnAudioFilterRead", 2);
-        if (f) orig_Filter = (FilterFn)hookMethod(f, (void*)hk_Filter);
+        if (f) hookMethod(f, (void*)hk_Filter, &orig_Filter);
         else P.FilterTrigger = nullptr;
     }
     if (!P.FilterTrigger) LOG("practice: no audio filter hook, pitch will follow speed");
-    if (SS && P.ssMirror >= 0) orig_SS_Start = (VoidFn)hookMethod(findMethod(SS, "Start", 0), (void*)hk_SS_Start);
+    if (SS && P.ssMirror >= 0) hookMethod(findMethod(SS, "Start", 0), (void*)hk_SS_Start, &orig_SS_Start);
     return orig_AAS_Update != nullptr;
 }

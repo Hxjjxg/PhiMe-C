@@ -4,6 +4,9 @@
 //     react to).
 //   - Ending: once the last note is done (no note objects left) and the song still has a while to go, jump the
 //     music to its end; the game then ends the level its own way.
+//   - Breaks (1.6.5): more than 5 s with no note in the middle of a song (from the latest end of everything before,
+//     Hold tails included, to the next note): from 0.3 s into it, skip to 1.5 s before that next note. Every note
+//     object of a level exists from its first frame, so this goes by the chart's times, not by what is on the field.
 // Not in practice levels (the section editor owns the clock there), not during the resume replay or a pause.
 #include "mod.h"
 #include "practice.h"
@@ -18,13 +21,14 @@ double cos(double x);
 
 static struct {
     int pcNow, pcOffset, pcAas, pcJc, pcPlaying, pcAudioTime;
+    int pcLi, pcOver, pcBreak, liOver;  // the end of a level (fastResult)
     int aasTime, aasSrc;
     const MethodInfo *aasSeek, *aasLen;
     int jcSorted, jcLines, jcNum;
     int jlAbove, jlBelow, jlSpeed, jlMove, jlRot;
     int leS, leE, leA, leB, leA2, leB2;  // JudgeLineEvent: startTime endTime start end start2 end2
     int numLists[4];
-    int noteTime, noteFloor, noteSpeed, noteType, noteRaw, noteX;
+    int noteTime, noteFloor, noteSpeed, noteType, noteRaw, noteX, noteHold, noteLine;
     Il2CppClass* SpeedEv;
     int evStart, evEnd, evFloor, evValue, evStride, evAdj;
     bool evValueType;
@@ -39,8 +43,13 @@ static float g_introTarget = 0, g_alpha = 0, g_endCheck = 0;
 static bool g_endReady = false;
 static float g_syncT = 0;  // seconds left to watch the music after a jump
 static int g_syncFixes = 0;
-static int g_mode = 0;  // what a tap does now: 1 = intro, 2 = ending
+static int g_mode = 0;  // what a tap does now: 1 = intro, 2 = ending, 3 = a break
 static Vec2 g_pos, g_size{196, 64};
+// breaks in the middle of the song: [from, next note) with nothing to hit, more than kBreak long
+static const float kBreak = 5.f, kBreakLead = 1.5f, kBreakIn = 0.3f;
+static const int kBreakMax = 64;
+static float g_brFrom[kBreakMax], g_brTo[kBreakMax];  // to = the next note's time
+static int g_brN = 0, g_brDone = -1;  // g_brDone: the last break skipped (or left behind)
 
 static int listView(Obj* list, Obj*** out) {
     if (!list) return 0;
@@ -56,6 +65,73 @@ static int listView(Obj* list, Obj*** out) {
     *out = (Obj**)arrayData(items);
     return n;
 }
+// ---------------- breaks in the middle ----------------
+// A note's end: its time, a Hold's plus its length. ChartNote.holdTime is in chart units like ChartNote.time, and
+// realTime = time * (1.875 / the line's bpm): a line's seconds per unit come from its notes (realTime / time).
+static void computeBreaks(Obj** sorted, int ns) {
+    g_brN = 0;
+    g_brDone = -1;
+    if (K.noteRaw < 0 || K.noteHold < 0 || K.noteType < 0) {
+        LOG("skip: breaks off (note fields missing)");
+        return;
+    }
+    int maxLine = 0;
+    for (int i = 0; i < ns; i++)
+        if (sorted[i] && K.noteLine >= 0 && fld<int>(sorted[i], K.noteLine) > maxLine) maxLine = fld<int>(sorted[i], K.noteLine);
+    if (maxLine > 100000) maxLine = 100000;
+    float* unit = (float*)malloc(sizeof(float) * (maxLine + 1));  // seconds per chart unit, per line (0 = not known yet)
+    if (unit) memset(unit, 0, sizeof(float) * (maxLine + 1));
+    for (int i = 0; i < ns; i++) {  // first pass: each line's unit from any of its notes
+        Obj* n = sorted[i];
+        int raw = n ? fld<int>(n, K.noteRaw) : 0;
+        int l = n && K.noteLine >= 0 ? fld<int>(n, K.noteLine) : 0;
+        if (raw > 0 && unit && l >= 0 && l <= maxLine && unit[l] == 0) unit[l] = fld<float>(n, K.noteTime) / raw;
+    }
+    float anyUnit = 0, busy = -1e30f, longest = 0;
+    for (int i = 0; i <= maxLine && unit && !anyUnit; i++) anyUnit = unit[i];
+    for (int i = 0; i < ns; i++) {
+        Obj* n = sorted[i];
+        if (!n || noteIsFake(n)) continue;  // (假键 are never hit)
+        float t = fld<float>(n, K.noteTime);
+        if (busy > -1e29f && t - busy > kBreak) {
+            if (t - busy > longest) longest = t - busy;
+            if (g_brN < kBreakMax) {
+                g_brFrom[g_brN] = busy;
+                g_brTo[g_brN] = t;
+                g_brN++;
+            }
+        }
+        float end = t;
+        if (fld<int>(n, K.noteType) == 3) {
+            int l = K.noteLine >= 0 ? fld<int>(n, K.noteLine) : 0;
+            float u = unit && l >= 0 && l <= maxLine && unit[l] > 0 ? unit[l] : anyUnit;
+            end = t + fld<float>(n, K.noteHold) * u;
+        }
+        if (end > busy) busy = end;
+    }
+    free(unit);
+    if (g_brN) {
+        char b[160];
+        int p = 0;
+        for (int i = 0; i < g_brN && i < 6 && p < (int)sizeof(b) - 24; i++)
+            p += snprintf(b + p, sizeof b - p, "%s%.1f-%.1f", i ? ", " : "", g_brFrom[i], g_brTo[i]);
+        LOG("skip: %d break(s) over %.0f s in the song (longest %.1f s): %s", g_brN, kBreak, longest, b);
+    } else {
+        LOG("skip: no break over %.0f s in the song", kBreak);
+    }
+}
+
+// the break now: its index when there is one to skip at `now`, else -1
+static int breakAt(float now) {
+    for (int i = 0; i < g_brN; i++) {
+        if (i <= g_brDone) continue;
+        if (now < g_brFrom[i] + kBreakIn) return -1;  // (in order: the later ones are later still)
+        if (now < g_brTo[i] - kBreakLead - 0.25f) return i;
+        g_brDone = i;  // left behind
+    }
+    return -1;
+}
+
 // ---------------- where the intro ends ----------------
 
 static void computeIntro(Obj* pc) {
@@ -63,6 +139,7 @@ static void computeIntro(Obj* pc) {
     Obj** sorted = nullptr;
     int ns = alive(jc) ? listView(fld<Obj*>(jc, K.jcSorted), &sorted) : 0;
     if (ns <= 0) return;  // chart not loaded yet: try again next frame
+    computeBreaks(sorted, ns);
     float first = 1e30f;
     for (int i = 0; i < ns; i++)
         if (sorted[i] && !noteIsFake(sorted[i])) {
@@ -164,23 +241,35 @@ static void showButton(bool on) {
 }
 
 // a tap on the pill (touches are read directly: the level has no EventSystem)
+static int g_downId = -1;
+static void resetDown(Obj* cg) {
+    if (g_down && alive(cg)) setScale(goTransform(gameObject(cg)), 1);
+    g_down = false;
+    g_downId = -1;
+}
 static bool tapped() {
     Obj* cg = (Obj*)g_btn.get();
     if (!alive(cg) || g_alpha < 0.5f) {
-        g_down = false;
+        resetDown(cg);
         return false;
     }
     TouchInfo t[4];
     int n = touches(t, 4);
+    if (g_down && n == 0) {
+        resetDown(cg);
+        return false;
+    }
     for (int i = 0; i < n; i++) {
         Vec2 p = screenToCanvas(t[i].pos);
         float dx = p.x - g_pos.x, dy = p.y - g_pos.y;
         bool inside = dx > -g_size.x / 2 - 16 && dx < g_size.x / 2 + 16 && dy > -g_size.y / 2 - 16 && dy < g_size.y / 2 + 16;
-        if (t[i].phase == 0 && inside) {
+        if (!g_down && t[i].phase == 0 && inside) {
             g_down = true;
+            g_downId = t[i].id;
             setScale(goTransform(gameObject(cg)), 0.94f);
-        } else if ((t[i].phase == 3 || t[i].phase == 4) && g_down) {
+        } else if (g_down && t[i].id == g_downId && (t[i].phase == 3 || t[i].phase == 4)) {
             g_down = false;
+            g_downId = -1;
             setScale(goTransform(gameObject(cg)), 1);
             if (inside && t[i].phase == 3) return true;
         }
@@ -206,6 +295,23 @@ static bool notesDone(Obj* pc, float now) {
     return true;
 }
 
+// 打完直接结算. FACT (asm, ProgressControl.Update 4.0.1.2): once nowTime + min(_offset, 0) > _audioLength + 0.2 and
+// LevelInformation.canLevelOver, the music is stopped and LevelInformation.levelOver set; from then _overTime +=
+// deltaTime each frame: the UI Animator gets "Over" (clip LevelOver, 0.67 s), gameCanvas shrinks between 1.0 and
+// 1.7 s (scale 0 after), and at 3.5 s StartCoroutine("LevelOver") (one end-of-frame screenshot + LoadScene
+// "LevelOver"). Nothing moves from 1.7 to 3.5 s: that wait is cut by moving _overTime to 3.5 once it passes 1.75.
+// levelBreak (the other branch: 1.2 s then TurnToNextScene) is left alone, as is the game's challenge mode.
+static void fastResult(Obj* pc) {
+    if (!g_cfg.fastResult || K.pcOver < 0 || K.liOver < 0 || courseClean() || practiceLevelNow()) return;
+    Obj* li = fld<Obj*>(pc, K.pcLi);
+    if (!li || !fld<bool>(li, K.liOver) || (K.pcBreak >= 0 && fld<bool>(pc, K.pcBreak))) return;
+    float& t = fld<float>(pc, K.pcOver);
+    if (t > 1.75f && t < 3.5f) {
+        LOG("skip: level over, result screen now (the game's wait cut at %.2f of 3.5 s)", t);
+        t = 3.5f;
+    }
+}
+
 static void skipFrame(void*) {
     Obj* pc = (Obj*)g_pc.get();
     if (!pc) return;
@@ -214,6 +320,7 @@ static void skipFrame(void*) {
         return;
     }
     if (g_prac.st != PR_OFF) return;
+    fastResult(pc);
     resync(pc);
     if (!g_built) build();
     float now = fld<float>(pc, K.pcNow);
@@ -233,9 +340,15 @@ static void skipFrame(void*) {
         }
         if (g_endReady) mode = 2;
     }
+    int br = running && !mode && g_introState != 0 ? breakAt(now) : -1;
+    if (br >= 0) mode = 3;
     if (mode) g_mode = mode;
     showButton(mode != 0);
-    if (!mode || !tapped()) return;
+    if (!mode) {
+        resetDown((Obj*)g_btn.get());
+        return;
+    }
+    if (!tapped()) return;
     if (g_mode == 1) {
         g_introDone = true;
         LOG("skip: intro skipped %.2f -> %.2f s", now, g_introTarget);
@@ -245,6 +358,11 @@ static void skipFrame(void*) {
         float len = songLength(pc);
         LOG("skip: ending skipped at %.2f s (song %.2f s)", now, len);
         if (len > 0) jumpTo(pc, len - 0.02f);
+    } else if (g_mode == 3 && br >= 0) {
+        g_brDone = br;
+        float to = g_brTo[br] - kBreakLead;
+        LOG("skip: break %d skipped %.2f -> %.2f s (next note %.2f s)", br, now, to, g_brTo[br]);
+        jumpTo(pc, to);
     }
     g_alpha = 0.99f;  // fade out from here
 }
@@ -255,11 +373,14 @@ void skipLevelStart(Obj* pc) {
     g_root.clear();
     g_btn.clear();
     g_built = g_introDone = g_endDone = g_endReady = g_down = false;
+    g_downId = -1;
     g_introState = 0;
     g_endCheck = 0;
     g_alpha = 0;
     g_mode = 0;
     g_syncT = 0;
+    g_brN = 0;
+    g_brDone = -1;
     static bool registered = false;
     if (!registered) {
         registered = true;
@@ -281,6 +402,13 @@ bool skipInstall() {
     K.pcJc = fieldOffset(PC, "judgeControl");
     K.pcPlaying = fieldOffset(PC, "isPlaying");
     K.pcAudioTime = fieldOffset(PC, "audioTime");
+    K.pcLi = fieldOffset(PC, "levelInformation");
+    K.pcOver = fieldOffset(PC, "_overTime");
+    K.pcBreak = fieldOffset(PC, "levelBreak");
+    Il2CppClass* LI = findClass("", "LevelInformation");
+    K.liOver = LI ? fieldOffset(LI, "levelOver") : -1;
+    if (K.pcLi < 0) K.liOver = -1;
+    LOG("skip: quick result screen %s", K.pcOver >= 0 && K.liOver >= 0 ? "ready" : "off (fields missing)");
     K.aasTime = fieldOffset(AAS, "time");
     K.aasSrc = fieldOffset(AAS, "audioSource");
     K.aasSeek = findMethod(AAS, "Seek", 1);
@@ -299,6 +427,8 @@ bool skipInstall() {
     K.noteType = fieldOffset(Note, "type");
     K.noteRaw = fieldOffset(Note, "time");
     K.noteX = fieldOffset(Note, "positionX");
+    K.noteHold = fieldOffset(Note, "holdTime");
+    K.noteLine = fieldOffset(Note, "judgeLineIndex");
     K.jlMove = fieldOffset(JL, "judgeLineMoveEvents");
     K.jlRot = fieldOffset(JL, "judgeLineRotateEvents");
     K.leS = -1;

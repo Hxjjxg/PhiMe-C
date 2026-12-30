@@ -13,12 +13,25 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $modRoot = $PSScriptRoot
+# 冰冰冰模式: everyday builds carry Apple's 🧊 (egg.bin); a release takes assets\egg\egg_public.bin (Twemoji's ice
+# cube, CC BY 4.0, credited in 关于). Both carry Shikana鹿奈's result music (permission given 2026-11-26, credited in
+# 关于) (serif_font.ps1 pmEggDefine reads this)
+$env:PM_EGG_PUBLIC = "1"
+# 更新日志 (src/changelog.cpp): release builds show what changed since the player's last version (main 1.5 only)
+$env:PM_RELEASE = "1"
 # the PhiMe root: the first folder up from this checkout (mod\ or a worktree under work\) that has game\
 $top = Split-Path $modRoot
 while ($top -and -not (Test-Path (Join-Path $top "game"))) { $top = Split-Path $top -Parent }
 if (-not $top) { throw "the PhiMe root (with game\) was not found above $modRoot" }
-if (-not $Ipa) { $Ipa = Join-Path $top "game\games.Pigeon.Phigros-4.0.1.2.ipa" }
-if (-not $Apk) { $Apk = Join-Path $top "game\com.PigeonGames.Phigros.apk" }
+# the current game = the one .ipa / .apk directly in game\ (older ones live in game\legacy\); names change per version
+function gamePackage([string]$ext) {
+  $f = @(Get-ChildItem -LiteralPath (Join-Path $top "game") -File -Filter "*.$ext")
+  if ($f.Count -ne 1) { throw "game\ must hold exactly one .$ext (found $($f.Count)); older ones go in game\legacy\" }
+  return $f[0].FullName
+}
+if (-not $Ipa) { $Ipa = gamePackage "ipa" }
+if (-not $Apk) { $Apk = gamePackage "apk" }
+Write-Host "game packages: $Ipa, $Apk"
 $modH = [IO.File]::ReadAllText((Join-Path $modRoot "src\mod.h"))
 if ($modH -notmatch '#define PM_VERSION "([^"]+)"') { throw "PM_VERSION not found in mod.h" }
 $ver = $matches[1]

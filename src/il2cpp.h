@@ -46,9 +46,21 @@ const MethodInfo* findMethod(Il2CppClass* k, const char* name, int argc, int fir
 const MethodInfo* findMethodSig(Il2CppClass* k, const char* name, int argc, const char* const* paramClasses);
 int fieldOffset(Il2CppClass* k, const char* name);
 
+namespace detail {
+template <typename Fn>
+inline void storeOrigRelease(void* slot, void* orig) {
+    __atomic_store_n((Fn*)slot, (Fn)orig, __ATOMIC_RELEASE);
+}
+}  // namespace detail
+
 // Redirect a method that the engine calls through MethodInfo (Unity messages, coroutines, delegates).
 // Works without writing to code pages, so it is fine on non-jailbroken iOS.
-void* hookMethod(const MethodInfo* m, void* replacement);
+// Stores the original pointer into *origSlot with release BEFORE publishing the replacement.
+void* hookMethodRaw(const MethodInfo* m, void* replacement, void (*storeOrig)(void*, void*), void* origSlot);
+template <typename Fn>
+inline Fn hookMethod(const MethodInfo* m, void* replacement, Fn* origSlot) {
+    return (Fn)hookMethodRaw(m, replacement, origSlot ? &detail::storeOrigRelease<Fn> : nullptr, (void*)origSlot);
+}
 
 // Call a parameterless method through the VM; a managed exception is caught and logged instead of
 // unwinding through native code. Returns false if it threw.
@@ -75,10 +87,22 @@ Il2CppObject* makeDelegate3(Il2CppClass* delegateClass, void* fn);
 
 // Redirect an engine internal call (icall). IL2CPP caches the resolved native function in a writable slot
 // that the managed wrapper loads with `adrp; [add;] ldr`. We decode that from the wrapper's code, so this is
-// not tied to fixed offsets. Returns the original native function, or null if the pattern isn't found.
-void* hookIcall(const MethodInfo* wrapper, const char* icallName, void* replacement);
-// virtual / interface dispatch goes through the class vtable: patch k's vtable entries of m (returns the original)
-void* hookVirtual(Il2CppClass* k, const MethodInfo* m, void* replacement);
+// not tied to fixed offsets. Stores the original into *origSlot with release BEFORE publishing replacement.
+void* hookIcallRaw(const MethodInfo* wrapper, const char* icallName, void* replacement,
+                   void (*storeOrig)(void*, void*), void* origSlot);
+template <typename Fn>
+inline Fn hookIcall(const MethodInfo* wrapper, const char* icallName, void* replacement, Fn* origSlot) {
+    return (Fn)hookIcallRaw(wrapper, icallName, replacement, origSlot ? &detail::storeOrigRelease<Fn> : nullptr,
+                            (void*)origSlot);
+}
+// virtual / interface dispatch goes through the class vtable: patch k's vtable entries of m (bounded by vtable_count),
+// storing the original into *origSlot with release BEFORE patching any vtable slot.
+void* hookVirtualRaw(Il2CppClass* k, const MethodInfo* m, void* replacement,
+                     void (*storeOrig)(void*, void*), void* origSlot);
+template <typename Fn>
+inline Fn hookVirtual(Il2CppClass* k, const MethodInfo* m, void* replacement, Fn* origSlot) {
+    return (Fn)hookVirtualRaw(k, m, replacement, origSlot ? &detail::storeOrigRelease<Fn> : nullptr, (void*)origSlot);
+}
 
 // Keep a managed object alive while native code holds it.
 struct Handle {

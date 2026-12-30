@@ -176,22 +176,62 @@ static void snapOne(const char* id, const char* lv, void*) {
     snprintf(g_kv[g_kvN].v, sizeof g_kv[g_kvN].v, "%s", v);
     g_kvN++;
 }
-static int g_guideSeen = 0, g_tutorialSeen = 0;  // PhiMeMod.loginGuide / .tutorial, kept across DeleteAll like the rest
+// All local PhiMe integer PlayerPrefs outside ModConfig (configSave handles ModConfig; PhiMeMod.allSongOpen
+// reflects the game save's chapter 8 unlock state and intentionally resets when another cloud save is loaded).
+static const char* const kPreservedIntKeys[] = {
+    "PhiMeMod.welcomed",
+    "PhiMeMod.loginGuide",
+    "PhiMeMod.tutorial",
+    "PhiMeMod.uiFold",
+    "PhiMeMod.iceDone",
+    "PhiMeMod.iceEgg",
+    "PhiMeMod.guidedSeen",
+    "PhiMeMod.barRatio",
+    "PhiMeMod.barScreen",
+    "PhiMeMod.barX0",
+    "PhiMeMod.barX1",
+    "PhiMeMod.barY",
+    "PhiMeMod.afExtras",
+    "PhiMeMod.seenVersion",
+    "PhiMeMod.af2026.everPlayed",
+    "PhiMeMod.af2026.prevScore",
+    "PhiMeMod.af2026.playCount",
+    "PhiMeMod.af2026.cond1Triggered",
+    "PhiMeMod.af2026.cond3Shown",
+    "PhiMeMod.af2026.cond4Shown",
+    "PhiMeMod.af2026.cond5Shown",
+    "PhiMeMod.af2026.randomMask",
+};
+static constexpr int kPreservedIntCount = (int)(sizeof(kPreservedIntKeys) / sizeof(kPreservedIntKeys[0]));
+struct IntSnap {
+    bool has;
+    int val;
+};
+static IntSnap g_intSnap[kPreservedIntCount];
+
 static void modPrefsSnapshot() {
     configLoad();
-    g_guideSeen = prefGetInt("PhiMeMod.loginGuide", 0);
-    g_tutorialSeen = prefGetInt("PhiMeMod.tutorial", 0);
+    for (int i = 0; i < kPreservedIntCount; i++) {
+        g_intSnap[i].val = 0;
+        g_intSnap[i].has = prefTryGetInt(kPreservedIntKeys[i], &g_intSnap[i].val);
+    }
     g_kvN = 0;
     forEachChart(snapOne, nullptr);
 }
 static void modPrefsRestore() {
     configSave();
     for (int i = 0; i < g_kvN; i++) prefSetStringRaw(g_kv[i].k, g_kv[i].v);
-    prefSetInt("PhiMeMod.welcomed", 1);
-    if (g_guideSeen) prefSetInt("PhiMeMod.loginGuide", 1);
-    if (g_tutorialSeen) prefSetInt("PhiMeMod.tutorial", g_tutorialSeen);
+    int restored = 0;
+    bool welcomedSet = false;
+    for (int i = 0; i < kPreservedIntCount; i++) {
+        if (!g_intSnap[i].has) continue;
+        prefSetIntRaw(kPreservedIntKeys[i], g_intSnap[i].val);
+        if (i == 0) welcomedSet = true;
+        restored++;
+    }
+    if (!welcomedSet) prefSetIntRaw("PhiMeMod.welcomed", 1);
     prefSave();
-    LOG("savedata: PhiMe settings and %d course records put back", g_kvN);
+    LOG("savedata: PhiMe settings, %d local prefs and %d course records put back", restored, g_kvN);
 }
 
 // ======================= PhiMe data inside the cloud save =======================
@@ -222,6 +262,7 @@ static Obj* hk_keySerialize(Obj* self, const MethodInfo* m) {
         bool w = detailsExportFile(path, &rec, &course);
         LOG("savedata: phime.json for the cloud save, %d details, %d course records%s", rec, course,
             w ? "" : " (NOT written)");
+        aprilfoolCloudWrite(dir);  // 愚人节曲包 records: phime_aprilfool.txt
     }
     return r;
 }
@@ -235,6 +276,7 @@ void saveWipe(bool after) {
     modPrefsRestore();
     char dir[400], path[480];
     if (!cloudDir(dir, sizeof dir)) return;
+    aprilfoolCloudMerge(dir);  // 愚人节曲包 records (phime_aprilfool.txt), if the save has them
     snprintf(path, sizeof path, "%sphime.json", dir);
     if (!fileExists(path)) return;
     int rec = 0, course = 0;
@@ -278,6 +320,11 @@ void saveAction(int action) {
         updatePick();
         return;
     }
+    if (action == SAVE_GUIDED) {
+        guidedEnsureFrame();
+        guidedToggle();
+        return;
+    }
     if (action == SAVE_RETRY) {
         retryOpenPage();
         return;
@@ -313,6 +360,11 @@ void saveAction(int action) {
         return;
     }
     if (action == SAVE_MASK_PREVIEW) {
+        if (!sandboxReady()) {
+            LOG("mask: preview refused: save sandbox unavailable (%s)", sandboxMissingHooks());
+            sandboxRefuseDialog(T("上隐条预览", "Hide bar preview"));
+            return;
+        }
         maskPreviewArm();
         if (maskPreviewStart()) {  // straight into Rrhar'il AT
             panelCloseNow();
@@ -353,14 +405,26 @@ void saveAction(int action) {
 // ======================= dialog =======================
 static const int C_CLAY = 0xD97757, C_IVORY = 0xFAF9F5, C_LINE = 0xE8E6DC, C_TEXT = 0x141413, C_BODY = 0x3D3D3A;
 static const float kDW = 760, kDH = 470, kDPad = 44, kDTop = kDH / 2;
-static const Vec2 kDClawd{kDW / 2 - 110, kDTop + 2 + 34};
 static Handle g_dRoot, g_dCard, g_dDim, g_dClawd, g_dBody;
 static float g_dOpenT = -1, g_dClawdT = 0, g_dTop = kDTop;  // g_dTop: half the open card's height
+static float g_dClawdX = kDW / 2 - 110;                     // Clawd near the open card's right edge
 static void (*g_dOk)() = nullptr;
 static void (*g_dCancel)() = nullptr;
 static void (*g_dExtra)() = nullptr;
 static bool g_dModal = false;
+// A dialog opened while one is on screen (a button's callback opening the next: the guide's pages, a question and
+// then its answer; the login's status card turning into the QR card): the backdrop stays and the new card
+// crossfades over the old one. Closing the whole dialog and opening a new one faded the backdrop out and in again
+// every time. While a button's callback runs, the card it belongs to counts as closed already.
+static bool g_dInButton = false, g_dChained = false;
+static Handle g_dOld;     // the card being replaced, fading out
+static float g_dOldT = 0;  // until it goes
 
+static void dropOldCard() {
+    Obj* o = (Obj*)g_dOld.get();
+    if (alive(o)) destroy(gameObject(o));
+    g_dOld.clear();
+}
 static void dialogClose() {
     Obj* r = (Obj*)g_dRoot.get();
     uiFadeAway(r, (Obj*)g_dCard.get());  // fades out (the card shrinking a little), then destroyed
@@ -369,13 +433,21 @@ static void dialogClose() {
     g_dDim.clear();
     g_dClawd.clear();
     g_dBody.clear();
+    g_dOld.clear();  // (it goes with the root)
     g_dOpenT = -1;
 }
 static void onDlgButton(void* u) {
     intptr_t k = (intptr_t)u;
     void (*f)() = k == 1 ? g_dOk : k == 2 ? g_dExtra : g_dCancel;
-    dialogClose();
-    if (f) f();
+    if (!f) {
+        dialogClose();
+        return;
+    }
+    g_dInButton = true;
+    g_dChained = false;
+    f();
+    g_dInButton = false;
+    if (!g_dChained) dialogClose();  // nothing new on the card: the dialog goes
 }
 static void onDlgDim(void*) {
     if (!g_dModal) onDlgButton(nullptr);
@@ -411,8 +483,12 @@ static void dialog(const char* title, const char* body, const char* cancel, void
     saveDialog(d);
 }
 
-bool saveDialogOpen() { return g_dRoot.h && alive((Obj*)g_dRoot.get()); }
-void saveDialogClose() { dialogClose(); }
+static bool dialogUp() { return g_dRoot.h && alive((Obj*)g_dRoot.get()); }
+bool saveDialogOpen() { return dialogUp() && !(g_dInButton && !g_dChained); }  // (closing: a button's callback runs)
+void saveDialogClose() {
+    dialogClose();
+    g_dChained = false;
+}
 void saveDialogBody(const char* body) {
     Obj* t = (Obj*)g_dBody.get();
     if (saveDialogOpen() && alive(t)) setText(t, body);
@@ -420,31 +496,54 @@ void saveDialogBody(const char* body) {
 
 void saveDialog(const SaveDialog& d) {
     const char *title = d.title, *body = d.body, *cancel = d.cancel, *ok = d.ok;
-    dialogClose();
+    bool swap = dialogUp();  // a dialog is on screen (or its button opened this one): this one takes its place
+    Obj* root;
+    if (swap) {
+        dropOldCard();  // (a third card in one tap: the first one goes at once)
+        Obj* old = (Obj*)g_dCard.get();
+        if (alive(old)) {
+            Obj* cg = addCanvasGroup(gameObject(old));
+            setBlocksRaycasts(cg, false);
+            setGroupAlpha(cg, 1);
+            uiFadeGroup(cg, 0);
+            g_dOld.set(old);
+            g_dOldT = 0.2f;
+        }
+        g_dCard.clear(), g_dClawd.clear(), g_dBody.clear();
+        g_dChained = true;
+        root = (Obj*)g_dRoot.get();
+    } else {
+        dialogClose();
+        root = overlayCanvas("PhiMeDialog", 32400);  // above the settings panel, B30 and its image preview
+        g_dRoot.set(root);
+        Obj* dim = image(root, "dim", SPR_SOLID, Color{0.08f, 0.07f, 0.06f, 0.f}, Vec2{0.5f, 0.5f}, Vec2{0, 0},
+                         Vec2{100, 100}, 0, true);
+        stretch(rt(dim), -20);
+        onClick(gameObject(dim), nullptr, onDlgDim, nullptr);
+        g_dDim.set(dim);
+    }
+    if (g_dInButton) g_dChained = true;  // (also when the callback closed the old one first: this one stays)
     g_dOk = d.onOk;
     g_dCancel = d.onCancel;
     g_dExtra = d.onExtra;
     g_dModal = d.modal || (!ok && !cancel);
-    Obj* root = overlayCanvas("PhiMeDialog", 32100);  // above the settings panel
-    g_dRoot.set(root);
-    Obj* dim = image(root, "dim", SPR_SOLID, Color{0.08f, 0.07f, 0.06f, 0.f}, Vec2{0.5f, 0.5f}, Vec2{0, 0},
-                     Vec2{100, 100}, 0, true);
-    stretch(rt(dim), -20);
-    onClick(gameObject(dim), nullptr, onDlgDim, nullptr);
-    g_dDim.set(dim);
     float H = d.height > kDH ? d.height : kDH, top = H / 2;
+    float W = d.width > kDW ? d.width : kDW;
+    float maxW = canvasW() - 60;  // (a narrow screen: never wider than it)
+    if (W > maxW && maxW > kDW) W = maxW;
     g_dTop = top;
+    g_dClawdX = W / 2 - 110;
     Obj* card = newUI("card", root);
-    place(card, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f}, Vec2{0, -16}, Vec2{kDW, H});
+    place(card, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f}, Vec2{0, -16}, Vec2{W, H});
     g_dCard.set(card);
-    image(card, "border", SPR_ROUND, rgb(C_LINE), Vec2{0.5f, 0.5f}, Vec2{0, 0}, Vec2{kDW + 4, H + 4}, 26);
-    image(card, "bg", SPR_ROUND, rgb(C_IVORY), Vec2{0.5f, 0.5f}, Vec2{0, 0}, Vec2{kDW, H}, 24, true);
-    g_dClawd.set(image(card, "clawd", SPR_CLAWD, rgb(0xFFFFFF), Vec2{0.5f, 0.5f}, Vec2{kDClawd.x, top + 2 + 34}, Vec2{120, 68}));
-    g_dClawdT = 0;
+    image(card, "border", SPR_ROUND, rgb(C_LINE), Vec2{0.5f, 0.5f}, Vec2{0, 0}, Vec2{W + 4, H + 4}, 26);
+    image(card, "bg", SPR_ROUND, rgb(C_IVORY), Vec2{0.5f, 0.5f}, Vec2{0, 0}, Vec2{W, H}, 24, true);
+    g_dClawd.set(image(card, "clawd", SPR_CLAWD, rgb(0xFFFFFF), Vec2{0.5f, 0.5f}, Vec2{g_dClawdX, top + 2 + 34}, Vec2{120, 68}));
+    if (!swap) g_dClawdT = 0;  // (a new card in place: Clawd keeps hopping in step)
     text(card, title, 30, rgb(C_TEXT), MiddleLeft, true, Vec2{0, 0.5f}, Vec2{0, 0.5f}, Vec2{kDPad, top - 52},
-         Vec2{kDW - 2 * kDPad - 120, 44});
-    image(card, "divider", SPR_SOLID, rgb(C_LINE), Vec2{0.5f, 0.5f}, Vec2{0, top - 92}, Vec2{kDW - 2 * kDPad, 2});
-    float bw = d.bodyW > 0 ? d.bodyW : kDW - 2 * kDPad;
+         Vec2{W - 2 * kDPad - 120, 44});
+    image(card, "divider", SPR_SOLID, rgb(C_LINE), Vec2{0.5f, 0.5f}, Vec2{0, top - 92}, Vec2{W - 2 * kDPad, 2});
+    float bw = d.bodyW > 0 ? d.bodyW : W - 2 * kDPad;
     Obj* bt = text(card, body, 22, rgb(C_BODY), UpperLeft, false, Vec2{0, 0.5f}, Vec2{0, 1}, Vec2{kDPad, top - 116},
                    Vec2{bw, 230 + (H - kDH)});
     setTextWrap(bt, true);
@@ -459,8 +558,14 @@ void saveDialog(const SaveDialog& d) {
     if (cancel) button(card, right, cancel, false, nullptr);
     if (d.extra) button(card, -1, d.extra, false, (void*)2);
     if (d.decorate) d.decorate(card);
-    setScale(card, 0.96f);
-    g_dOpenT = 0;
+    if (swap) {  // crossfade with the old card, no zoom
+        Obj* cg = addCanvasGroup(gameObject(card));
+        setGroupAlpha(cg, 0);
+        uiFadeGroup(cg, 1);
+    } else {
+        setScale(card, 0.96f);
+        g_dOpenT = 0;
+    }
     onEveryFrame(savedataFrame);  // the opening animation
 }
 
@@ -472,6 +577,10 @@ static void dialogTick() {
         return;
     }
     float dt = unscaledDt();
+    if (g_dOld.h) {  // the replaced card has faded out
+        g_dOldT -= dt;
+        if (g_dOldT <= 0) dropOldCard();
+    }
     if (g_dOpenT >= 0) {
         g_dOpenT += dt / 0.18f;
         float t = g_dOpenT >= 1 ? 1 : g_dOpenT, u = 1 - t, e = 1 - u * u * u;
@@ -484,14 +593,14 @@ static void dialogTick() {
     Obj* c = (Obj*)g_dClawd.get();
     if (alive(c)) {
         g_dClawdT += dt;
-        setPos(rt(c), Vec2{kDClawd.x, g_dTop + 2 + 34 + clawdHop(g_dClawdT, 14)});
+        setPos(rt(c), Vec2{g_dClawdX, g_dTop + 2 + 34 + clawdHop(g_dClawdT, 14)});
     }
 }
 
 // ======================= first-run guide (新手引导) =======================
 // Six short pages: what PhiMe is, song select, practice, display + skins, how this install logs in, the last tips.
 // Shown once (pref PhiMeMod.tutorial = 2; 1.1.x and older users get it once too, their old welcome was one card),
-// and again from PhiMe 小助手 → 关于 → 新手引导. The login page depends on the install:
+// and again from PhiMe 小助手 → 通用 → 帮助 → 新手引导. The login page depends on the install:
 //   Android: the re-signed APK can't use the game's TapTap login -> PhiMe's QR login (account.cpp)
 //   iOS, official bundle ID (TrollStore, wildcard-profile certificates): the game's own login, PhiMe stays out
 //   iOS, changed bundle ID (Apple-ID signing): the game's login fails with -101 sdk_not_matched -> PhiMe's QR login
@@ -584,11 +693,11 @@ static void showPage() {
     case 0:
         body = T("PhiMe 是 Phigros 的非官方 Mod，免费开源、禁止商用：花钱买到的，那你被骗了！它不改判定和分数，只帮你练习、推分和换皮肤。\n\n"
                  "设置入口：游戏「设置」里的「PhiMe 小助手」，选歌界面也有一个。\n\n"
-                 "这份引导以后在「小助手 → 关于 → 新手引导」还能再看。",
+                 "这份引导以后在「小助手 → 通用 → 新手引导」还能再看。",
                  "PhiMe is an unofficial Phigros mod, free and open source, no commercial use: if you paid for it, you were scammed! "
                  "It never changes judgements or scores; it helps you practise, push your scores and change skins.\n\n"
                  "Settings: PhiMe Assistant in the game's Settings; song select has an entry too.\n\n"
-                 "You can read this guide again under Assistant → About → Guide.");
+                 "You can read this guide again under Assistant → General → Guide.");
         break;
     case 1:
         body = T("封面下方多了一排按钮：\n"
@@ -597,14 +706,15 @@ static void showPage() {
                  "· 自动：Clawd 帮你打，成绩不保存\n"
                  "· 普通 / 课题：课题模式的判定和计分，记录只存本机\n"
                  "· 详情：判定数和 4 位小数准度\n\n"
-                 "小助手「游玩」页里还有 B30 成绩：Best 27 + Phi 3 和每张谱面的推分准度。",
+                 "小助手的「游玩」页还有 B30 成绩（Best 27 + Phi 3、全部成绩、一览图）、延迟分析和自动重开。",
                  "A row of buttons under the cover:\n"
                  "· Mirror: the chart flipped left-right\n"
                  "· Practice: opens the section editor in the song, nothing saved\n"
                  "· Auto: Clawd plays for you, nothing saved\n"
                  "· Normal / Course: course-mode judging and scoring, records on this device\n"
                  "· Details: judgement counts and 4-decimal accuracy\n\n"
-                 "The Assistant's Play page has Best 30: Best 27 + Phi 3 and the accuracy each chart needs for +0.01.");
+                 "The Assistant's Play page has Best 30 (Best 27 + Phi 3, every record, a summary image), the latency check "
+                 "and auto restart.");
         break;
     case 2:
         body = T("开着「练习」进歌会打开选段面板：拖 A / B 两个把手选一段，双指缩放时间轴。\n"
@@ -619,27 +729,31 @@ static void showPage() {
                  "While paused, Sections at the bottom of the screen brings the editor back.");
         break;
     case 3:
-        body = T("「显示」页：准度显示、判定详情、上隐条，还能隐藏分数和连击。\n"
-                 "「其他」页：区分大小 P（±40 ms 金色特效）、正解音、快速加载、语言。\n"
-                 "「皮肤」页：导入 Phira 格式的皮肤包（zip），音符、打击特效和打击音都会换，三种音效可以分别调音量。\n\n"
-                 "继续前回放、开头 / 结尾的 SKIP 在打歌时自动出现。",
-                 "Display: accuracy line, judgement counts, the top hide bar, hiding score and combo.\n"
-                 "Other: Critical Perfect (±40 ms, gold effect), on-time hit sounds, fast loading, language.\n"
-                 "Skins: import Phira skin packs (zip): notes, hit effects and hit sounds, each sound with its own volume.\n\n"
-                 "Replay before resuming and the intro / ending SKIP show up by themselves while playing.");
+        body = T("「界面」页：准度、判定详情、偏移条、EARLY / LATE、区分大小 P、上隐条，也能隐藏分数和连击。\n"
+                 "「皮肤与音效」页：导入 Phira 格式的皮肤包（zip）并预览，音符、打击特效和打击音都会换；正解音和三种打击音量也在这里。\n"
+                 "「通用」页：语言、快速加载、账号登录和帮助。\n\n"
+                 "继续前回放、开头 / 结尾的 SKIP 和结算界面的「回放」，打歌时会自己出现。",
+                 "HUD: accuracy, judgement counts, the timing bar, EARLY / LATE, Critical Perfect, the top hide bar, hiding score "
+                 "and combo.\n"
+                 "Skins & Sound: import and preview Phira skin packs (zip): notes, hit effects and hit sounds; on-time hit "
+                 "sounds and the three hit sound volumes are here too.\n"
+                 "General: language, fast loading, the account login and help.\n\n"
+                 "Replay before resuming, the intro / ending SKIP and Replay on the result screen show up by themselves.");
         break;
     case 4:
         body = loginPageText();
         break;
     default:
         body = T("· 卸载官方版前，先在官方版里同步一次云存档，装好后登录再同步回来\n"
-                 "· 现在不登录也没关系：小助手的「账号」页随时可以登录，也能看到这个安装该用哪种登录\n"
-                 "· 遇到问题：把 Mod 文件夹里的 PhiMeMod-least.log 发给作者（「关于」页点「打开」），再说说在哪一步出的问题\n"
+                 "· 现在不登录也没关系：小助手「通用」页的账号一栏随时可以登录，也能看到这个安装该用哪种登录\n"
+                 "· 遇到问题：先点「通用 → 分析日志」，再把 Mod 文件夹里的 PhiMeMod-least.log 发给作者，说说在哪一步出的问题\n"
                  "· 练习、自动和课题的成绩都不会写进游戏记录\n\n"
                  "请支持正版，支持鸽游～",
                  "· Before uninstalling the official game, sync its cloud save; log in here and sync it back\n"
-                 "· No need to log in now: the Assistant's Account tab logs in any time and shows which login this install uses\n"
-                 "· Problems: send the author PhiMeMod-least.log from the mod folder (About → Open) and say what you were doing\n"
+                 "· No need to log in now: the Account box on the Assistant's General page logs in any time and shows which login "
+                 "this install uses\n"
+                 "· Problems: tap General → Check the log, then send the author PhiMeMod-least.log from the mod folder and say "
+                 "what you were doing\n"
                  "· Practice, autoplay and course runs never reach the game's records\n\n"
                  "Please support the official game!");
         break;
@@ -740,10 +854,10 @@ bool savedataInstall() {
     S.songId = Song ? fieldOffset(Song, "songsId") : -1;
     S.songLevels = Song ? fieldOffset(Song, "levels") : -1;
     const MethodInfo* keySer = KeyMod ? findMethod(KeyMod, "Serialize", 0) : nullptr;
-    if (keySer) orig_keySerialize = (SerFn)hookVirtual(KeyMod, keySer, (void*)hk_keySerialize);
+    if (keySer) hookVirtual(KeyMod, keySer, (void*)hk_keySerialize, &orig_keySerialize);
     Il2CppClass* CS = findClass("", "ChapterSelector");
     const MethodInfo* csStart = CS ? findMethod(CS, "Start", 0) : nullptr;
-    if (csStart) orig_CS_Start = (VoidFn)hookMethod(csStart, (void*)hk_CS_Start);
+    if (csStart) hookMethod(csStart, (void*)hk_CS_Start, &orig_CS_Start);
     bool temp = S.tmpPath && S.dirExists && S.dirDelete && S.dirCreate;
     LOG("savedata: phime.json in the cloud save %s, temp folder %s, OpenURL %s, welcome %s",
         orig_keySerialize ? "on" : "off", temp ? "on" : "off", S.openURL ? "on" : "off", orig_CS_Start ? "on" : "off");

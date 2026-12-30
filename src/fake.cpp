@@ -183,10 +183,13 @@ void fakeAfterNotes(Obj* num) {
         int n = listView(list, &e);
         for (int i = n - 1; i >= 0; i--) {
             Obj* c = e[i];
-            if (!alive(c)) continue;
+            if (!c) continue;
+            // (the managed fields stay readable on a destroyed control; only the fakes with work to do pay for an engine call)
             Obj* note = fld<Obj*>(c, F.ctlNote[k]);
             if (!note || fld<int>(note, F.noteLine) / 2 < g_first) continue;
             float t = fld<float>(note, F.noteTime), end = k == 2 ? t + fld<float>(note, F.noteHold) : t;
+            if (!(now >= end) && !(k == 2 && now >= t && F.holdMove)) continue;
+            if (!alive(c)) continue;
             if (now >= end) {
                 static const MethodInfo* removeAt[4];
                 if (!removeAt[k]) removeAt[k] = findMethod(il2cpp_object_get_class(list), "RemoveAt", 1);

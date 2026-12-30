@@ -13,6 +13,7 @@
 // While a skin is on, Critical Perfect is off (skins have no gold / orange variants).
 #include "mod.h"
 #include "skinpack.h"
+#include "skin_retire.h"
 
 using namespace il2cpp;
 using namespace unity;
@@ -64,7 +65,19 @@ static StandIn g_si[32];
 static int g_siN = 0;
 static Handle g_bodyTex[2];  // the hold bodies (normal, multi-hit), resampled from the atlas' middle
 static int g_bodyRows[2];
+static Handle g_oldBodyTex[16];  // replaced hold bodies kept alive until pack unload
+static int g_oldBodyN = 0;
 static int g_loadErr = 0;  // the last load's SkinError (0 = fine)
+
+static void fxDetachAll();
+static void clearLevelRefs();
+static void restoreLevelHolders();
+static void uiTapRestoreOnly();
+static void pvDropIfShared(bool defer, int scene);
+static int g_packUsedScene = -1;  // scene where any sprite/texture of the current pack was handed out
+static bool g_restoring = false;  // bypass hk_setSprite while restoring original sprites
+
+static void markPackUsed() { g_packUsedScene = activeSceneHandle(); }
 
 static int g_loadedIdEarly();
 bool skinActive() { return g_cfg.skin && g_loaded && g_loadedIdEarly() == g_cfg.skinId; }
@@ -90,35 +103,66 @@ static Color argb(uint32_t c) {
     uint32_t a = (c >> 24) & 255;
     return Color{((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, (a ? a : 255) / 255.f};
 }
-static bool readAll(const char* path, uint8_t** out, uint32_t* n) {
+enum SkinReadStatus { SKIN_READ_OK, SKIN_READ_MISSING, SKIN_READ_ERR };
+static SkinReadStatus readAllStatus(const char* path, uint8_t** out, uint32_t* n, bool allowEmpty = false) {
     *out = nullptr;
     *n = 0;
     int fd = open(path, 0);
-    if (fd < 0) return false;
+    if (fd < 0) return pm_errno() == PM_ENOENT ? SKIN_READ_MISSING : SKIN_READ_ERR;
     long len = lseek(fd, 0, 2);
-    if (len <= 0 || len > 256L * 1024 * 1024) {  // (skinpack.cpp takes up to 256 MiB)
+    if (len < 0 || (!allowEmpty && len == 0) || len > 256L * 1024 * 1024) {  // (skinpack.cpp takes up to 256 MiB)
         close(fd);
-        return false;
+        return SKIN_READ_ERR;
+    }
+    if (len == 0) {
+        close(fd);
+        return SKIN_READ_OK;
     }
     uint8_t* b = (uint8_t*)malloc((size_t)len);
-    bool ok = b && pread(fd, b, (size_t)len, 0) == len;
+    if (!b) {
+        close(fd);
+        return SKIN_READ_ERR;
+    }
+    long got = 0;
+    bool ok = true;
+    while (got < len) {
+        ssize_t r = pread(fd, b + got, (size_t)(len - got), got);
+        if (r <= 0) {
+            ok = false;
+            break;
+        }
+        got += r;
+    }
     close(fd);
     if (!ok) {
         free(b);
-        return false;
+        return SKIN_READ_ERR;
     }
     *out = b;
     *n = (uint32_t)len;
-    return true;
+    return SKIN_READ_OK;
+}
+static bool readAll(const char* path, uint8_t** out, uint32_t* n) {
+    return readAllStatus(path, out, n) == SKIN_READ_OK;
 }
 static bool writeAll(const char* path, const uint8_t* b, uint32_t n) {
     char tmp[600];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     int fd = open(tmp, PM_O_REPLACE, 0644);
     if (fd < 0) return false;
-    bool ok = write(fd, b, n) == (ssize_t)n;
-    close(fd);
-    return ok && rename(tmp, path) == 0;
+    bool ok = true;
+    for (uint32_t off = 0; off < n;) {
+        ssize_t w = write(fd, b + off, n - off);
+        if (w <= 0) {
+            ok = false;
+            break;
+        }
+        off += (uint32_t)w;
+    }
+    if (close(fd) != 0) ok = false;
+    if (ok) ok = rename(tmp, path) == 0;
+    if (!ok) unlink(tmp);
+    return ok;
 }
 // ---- the library: <mod folder>/skins/<id>.zip + index.txt ("id\tname\tauthor" per line) ----
 extern "C" int unlink(const char* path);
@@ -130,6 +174,8 @@ static const int kLibMax = 16;
 static LibEntry g_lib[kLibMax];
 static int g_libN = 0, g_loadedId = 0, g_failedId = 0;
 static bool g_libRead = false;
+static bool g_legacyDone = false;
+static bool g_legacyTried = false;
 static int g_loadedIdEarly() { return g_loadedId; }
 static void libDir(char* out, int cap) {
     snprintf(out, cap, "%s/skins", modFolderPath());
@@ -140,15 +186,23 @@ static void libFile(int id, char* out, int cap) {
     libDir(d, sizeof d);
     snprintf(out, cap, "%s/%d.zip", d, id);
 }
-static void libWrite() {
+static bool libRead();
+static bool libWrite() {
+    if (!pmskin::libCanMutate(g_libRead)) {
+        PM_ONCE("skin: refusing to write skins/index.txt before index is loaded");
+        return false;
+    }
     char d[500], p[600];
     libDir(d, sizeof d);
     snprintf(p, sizeof p, "%s/index.txt", d);
     static char buf[kLibMax * 280];
     int len = 0;
-    for (int i = 0; i < g_libN && len < (int)sizeof buf - 280; i++)
-        len += snprintf(buf + len, sizeof buf - len, "%d\t%s\t%s\n", g_lib[i].id, g_lib[i].name, g_lib[i].author);
-    writeAll(p, (const uint8_t*)buf, (uint32_t)len);
+    for (int i = 0; i < g_libN; i++) {
+        int r = snprintf(buf + len, sizeof buf - len, "%d\t%s\t%s\n", g_lib[i].id, g_lib[i].name, g_lib[i].author);
+        if (r < 0 || len + r >= (int)sizeof buf) return false;
+        len += r;
+    }
+    return writeAll(p, (const uint8_t*)buf, (uint32_t)len);
 }
 static void cleanCopy(char* dst, int cap, const char* s) {  // no tabs / line breaks in the index
     snprintf(dst, cap, "%s", s);
@@ -156,36 +210,118 @@ static void cleanCopy(char* dst, int cap, const char* s) {  // no tabs / line br
         if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
 }
 static int libAdd(const uint8_t* zip, uint32_t n, const char* name, const char* author) {
+    if (!libRead()) {
+        PM_ONCE("skin: refusing libAdd while skins/index.txt is unread");
+        return 0;
+    }
     if (g_libN >= kLibMax) return 0;
     int id = 1;
     for (int i = 0; i < g_libN; i++)
         if (g_lib[i].id >= id) id = g_lib[i].id + 1;
     char p[600];
     libFile(id, p, sizeof p);
-    if (!writeAll(p, zip, n)) return 0;
+    if (!writeAll(p, zip, n)) {
+        LOG("skin: failed to write pack zip %s", p);
+        return 0;
+    }
     LibEntry& e = g_lib[g_libN++];
     e.id = id;
     cleanCopy(e.name, sizeof e.name, name && name[0] ? name : "Phira skin");
     cleanCopy(e.author, sizeof e.author, author ? author : "");
-    libWrite();
+    if (!libWrite()) {
+        g_libN--;
+        unlink(p);
+        LOG("skin: failed to commit index.txt for pack %d, rolled back zip", id);
+        return 0;
+    }
     return id;
 }
-static void libRead() {
-    if (g_libRead) return;
-    g_libRead = true;
+static void libMigrateLegacy() {
+    if (g_legacyDone || g_legacyTried) return;
+    g_legacyTried = true;
+    // 0.26.x kept one pack as <mod folder>/skin.zip: move it into the library, deleting old ONLY after commit succeeds
+    char old[600];
+    snprintf(old, sizeof old, "%s/skin.zip", modFolderPath());
+    uint8_t* b = nullptr;
+    uint32_t n = 0;
+    SkinReadStatus st = readAllStatus(old, &b, &n);
+    if (st == SKIN_READ_MISSING) {
+        g_legacyDone = true;
+        return;
+    }
+    if (st != SKIN_READ_OK) {
+        LOG("skin: legacy skin.zip could not be read, kept for retry");
+        return;
+    }
+    SkinPack pk;
+    SkinResult res;
+    if (!skinPackLoad(b, n, &pk, &res)) {
+        LOG("skin: legacy skin.zip failed to parse (%s), kept untouched", skinErrorName(res.err));
+        free(b);
+        return;
+    }
+    int id = libAdd(b, n, pk.name, pk.author);
+    skinPackFree(&pk);
+    free(b);
+    if (id > 0) {
+        if (g_cfg.skinId == 0) g_cfg.skinId = id;
+        unlink(old);
+        g_legacyDone = true;
+        LOG("skin: old skin.zip moved into the library as %d", id);
+    } else {
+        LOG("skin: legacy skin.zip migration failed (%d/%d packs), original kept for retry", g_libN, kLibMax);
+    }
+}
+static bool libRead() {
+    if (g_libRead) {
+        libMigrateLegacy();
+        return true;
+    }
     char d[500], p[600];
     libDir(d, sizeof d);
     snprintf(p, sizeof p, "%s/index.txt", d);
-    uint8_t* b;
-    uint32_t n;
-    if (readAll(p, &b, &n)) {
+    uint8_t* b = nullptr;
+    uint32_t n = 0;
+    SkinReadStatus st = readAllStatus(p, &b, &n, true);
+    if (st == SKIN_READ_ERR) {
+        PM_ONCE("skin: skins/index.txt read failed, keeping retryable");
+        return false;
+    }
+    g_libRead = true;
+    if (st == SKIN_READ_OK && b && n > 0) {
         char* s = (char*)b;
         uint32_t i = 0;
         while (i < n && g_libN < kLibMax) {
             char* line = s + i;
             uint32_t j = i;
             while (j < n && s[j] != '\n') j++;
-            s[j < n ? j : n - 1] = 0;  // (a last line without \n loses its last byte only if unterminated)
+            char save = j < n ? s[j] : 0;
+            if (j < n) s[j] = 0;
+            else {
+                // unterminated last line: copy safely into local buffer
+                char last[320];
+                uint32_t len = n - i;
+                if (len >= sizeof last) len = sizeof last - 1;
+                memcpy(last, line, len);
+                last[len] = 0;
+                char* f[3] = {last, nullptr, nullptr};
+                int k = 1;
+                for (char* c = last; *c && k < 3; c++)
+                    if (*c == '\t') {
+                        *c = 0;
+                        f[k++] = c + 1;
+                    }
+                int id = 0;
+                for (char* c = f[0]; *c >= '0' && *c <= '9'; c++) id = id * 10 + (*c - '0');
+                if (id > 0 && f[1]) {
+                    LibEntry& e = g_lib[g_libN++];
+                    e.id = id;
+                    snprintf(e.name, sizeof e.name, "%s", f[1]);
+                    snprintf(e.author, sizeof e.author, "%s", f[2] ? f[2] : "");
+                }
+                break;
+            }
+            (void)save;
             char* f[3] = {line, nullptr, nullptr};
             int k = 1;
             for (char* c = line; *c && k < 3; c++)
@@ -205,22 +341,9 @@ static void libRead() {
         }
         free(b);
     }
-    // 0.26.x kept one pack as <mod folder>/skin.zip: move it into the library
-    char old[600];
-    snprintf(old, sizeof old, "%s/skin.zip", modFolderPath());
-    if (readAll(old, &b, &n)) {
-        SkinPack pk;
-        SkinResult res;
-        if (skinPackLoad(b, n, &pk, &res)) {
-            int id = libAdd(b, n, pk.name, pk.author);
-            if (id && g_cfg.skinId == 0) g_cfg.skinId = id;
-            skinPackFree(&pk);
-            LOG("skin: old skin.zip moved into the library as %d", id);
-        }
-        free(b);
-        unlink(old);
-    }
+    libMigrateLegacy();
     LOG("skin: library has %d pack(s), current %d (%s)", g_libN, g_cfg.skinId, g_cfg.skin ? "on" : "off");
+    return true;
 }
 
 // ours, not referenced by any scene: without this, a scene change's UnloadUnusedAssets may destroy it
@@ -285,23 +408,215 @@ static Obj* spriteSafe(Obj* tex, Rect r, Vec2 pivot, float ppu) {
     }
     return s;
 }
-static Obj* makeTexture(SkinBlob& b, float* k) {
+// nonReadable: the picture lives on the GPU only (the panel's preview: nothing reads its pixels back)
+static Obj* makeTexture(SkinBlob& b, float* k, bool nonReadable = false) {
     *k = 1;
     if (!b.data || !b.size) return nullptr;
     Obj* tex = il2cpp_object_new(S.Texture2D);
     callm<void>(S.texCtor, tex, 2, 2);
     Il2CppArray* arr = newArray(S.Byte, b.size);
-    if (!arr) return nullptr;
+    if (!arr) {
+        destroy(tex);
+        return nullptr;
+    }
     memcpy(arrayData(arr), b.data, b.size);
-    bool readable = false;
+    bool readable = nonReadable;  // (LoadImage's markNonReadable)
     void* args[] = {tex, arr, &readable};
     bool ok;
     Obj* r = invokeObj(S.loadImage, nullptr, args, &ok);
-    if (!ok || !r || !*(bool*)((char*)r + sizeof(Il2CppObject))) return nullptr;  // boxed bool
+    if (!ok || !r || !*(bool*)((char*)r + sizeof(Il2CppObject))) {  // boxed bool
+        destroy(tex);
+        return nullptr;
+    }
     tex = shrinkTexture(tex, b, k);
     if (S.texWrap) callm<void>(S.texWrap, tex, 1);  // clamp: no bleeding at the edges
     keep(tex);
     return tex;
+}
+
+// Hit effect frames: cols x rows, left to right, top to bottom, on whole pixels (a size that does not divide, 4096 / 7,
+// leaves frames a pixel apart in size, never a rect outside the picture). Returns how many were made.
+static int cutFrames(Obj* tex, int w, int h, int cols, int rows, Handle* out, int cap) {
+    int n = 0, bad = 0;
+    for (int r = 0; r < rows && n < cap; r++)
+        for (int c = 0; c < cols && n < cap; c++) {
+            int x0 = c * w / cols, x1 = (c + 1) * w / cols;
+            int y0 = r * h / rows, y1 = (r + 1) * h / rows;  // from the top
+            Rect rc{(float)x0, (float)(h - y1), (float)(x1 - x0), (float)(y1 - y0)};
+            Obj* s = alive(tex) ? spriteSafe(tex, rc, Vec2{0.5f, 0.5f}, 100.f) : nullptr;
+            if (!s) {
+                bad++;
+                continue;
+            }
+            out[n++].set(keep(s));
+        }
+    if (bad) LOG("skin: %d of %d hit effect frames could not be made", bad, cols * rows);
+    return n;
+}
+
+static int g_loadGen = 0;           // +1 for every pack loaded (the panel's preview shares its textures)
+static bool g_infoSounds = false;   // the loaded pack has hit sounds of its own
+
+static int destroyHandle(Handle& h) {
+    Obj* o = (Obj*)h.get();
+    h.clear();
+    if (alive(o)) {
+        destroy(o);
+        return 1;
+    }
+    return 0;
+}
+
+static bool isLevelAlive();
+static bool isSettingAlive();
+static bool isSharedPreviewActive();
+static int releaseUiTap(bool defer, int scene);
+
+struct RetiredAsset {
+    Handle h;
+    int scene;
+};
+static RetiredAsset* g_retAssets = nullptr;
+static int g_retAssetsN = 0, g_retAssetsCap = 0;
+static int g_retWatchScene = -1;
+static bool g_retWatchReg = false;
+
+static int flushRetiredAssets() {
+    if (g_retAssetsN <= 0) return 0;
+    int curScene = activeSceneHandle();
+    int freed = 0;
+    for (int i = 0; i < g_retAssetsN;) {
+        if (!pmskin::retiredAssetCanFlush(curScene, g_retAssets[i].scene)) {
+            i++;
+            continue;
+        }
+        freed += destroyHandle(g_retAssets[i].h);
+        g_retAssets[i] = g_retAssets[--g_retAssetsN];
+        g_retAssets[g_retAssetsN].h.h = 0;
+    }
+    if (freed > 0) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG("skin: flushed %d deferred old skin asset(s) after scene change", freed);
+        }
+    }
+    return freed;
+}
+
+static void retireAssetFrame(void*) {
+    if (g_retAssetsN <= 0) return;
+    int sc = activeSceneHandle();
+    if (sc == g_retWatchScene) return;
+    g_retWatchScene = sc;
+    flushRetiredAssets();
+}
+
+static int retireHandle(Handle& h, int scene) {
+    if (!h.h) return 0;
+    if (g_retAssetsN == g_retAssetsCap) {
+        int c = g_retAssetsCap ? g_retAssetsCap * 2 : 128;
+        RetiredAsset* q = (RetiredAsset*)malloc(sizeof(RetiredAsset) * (size_t)c);
+        if (!q) {
+            PM_ONCE("skin: out of memory growing deferred skin asset queue");
+            h.clear();
+            return 0;
+        }
+        if (g_retAssets) {
+            memcpy(q, g_retAssets, sizeof(RetiredAsset) * (size_t)g_retAssetsN);
+            free(g_retAssets);
+        }
+        g_retAssets = q;
+        g_retAssetsCap = c;
+    }
+    g_retAssets[g_retAssetsN].h.h = h.h;
+    g_retAssets[g_retAssetsN].scene = scene;
+    g_retAssetsN++;
+    h.h = 0;
+    if (!g_retWatchReg) {
+        g_retWatchReg = true;
+        g_retWatchScene = scene;
+        onEveryFrame(retireAssetFrame);
+    }
+    return 1;
+}
+
+static int retireOrDestroyHandle(Handle& h, bool defer, int scene) {
+    return defer ? retireHandle(h, scene) : destroyHandle(h);
+}
+
+// Restore all known active renderers / Images / note templates back to the game's original sprites,
+// then destroy (or defer to next scene change if any untracked holder may remain) every Unity asset owned by the pack (C3).
+static void releaseLoadedPack() {
+    int curScene = activeSceneHandle();
+    bool levelAlive = isLevelAlive();
+    bool settingAlive = isSettingAlive();
+    bool sharedPreview = isSharedPreviewActive();
+    bool usedHere = (g_packUsedScene == curScene);
+    // Immediate destroy is only safe when this pack never handed sprites to anything in the current scene.
+    bool defer = pmskin::packMustDeferDestroy(usedHere, levelAlive, settingAlive, sharedPreview,
+                                              !usedHere && !levelAlive && !settingAlive && !sharedPreview);
+
+    g_restoring = true;
+    fxDetachAll();
+    restoreLevelHolders();
+    uiTapRestoreOnly();
+    g_restoring = false;
+
+    pvDropIfShared(defer, curScene);
+    int released = 0;
+    released += releaseUiTap(defer, curScene);
+    for (int i = 0; i < g_frameN; i++) released += retireOrDestroyHandle(g_frames[i], defer, curScene);
+    g_frameN = 0;
+    for (int i = 0; i < g_mapN; i++) {
+        Obj* to = (Obj*)g_map[i].to.get();
+        bool inSi = false;
+        for (int j = 0; j < g_siN; j++)
+            if (g_si[j].raw == to) {
+                inSi = true;
+                break;
+            }
+        g_map[i].from.clear();
+        g_map[i].rf = g_map[i].rt = nullptr;
+        if (inSi) {
+            g_map[i].to.clear();
+        } else {
+            released += retireOrDestroyHandle(g_map[i].to, defer, curScene);
+        }
+    }
+    g_mapN = 0;
+    for (int i = 0; i < g_siN; i++) {
+        released += retireOrDestroyHandle(g_si[i].s, defer, curScene);
+        g_si[i].raw = nullptr;
+    }
+    g_siN = 0;
+    for (float& p : g_ppu) p = 0;
+    clearLevelRefs();
+    for (int i = 0; i < 2; i++) {
+        released += retireOrDestroyHandle(g_bodyTex[i], defer, curScene);
+        g_bodyRows[i] = 0;
+    }
+    for (int i = 0; i < g_oldBodyN; i++) released += retireOrDestroyHandle(g_oldBodyTex[i], defer, curScene);
+    g_oldBodyN = 0;
+    for (int i = 0; i < SK_FILE_COUNT; i++) released += retireOrDestroyHandle(g_tex[i], defer, curScene);
+    g_loaded = false;
+    g_loadedId = 0;
+    g_packUsedScene = -1;
+    if (released > 0) {
+        if (defer) {
+            static bool loggedDefer = false;
+            if (!loggedDefer) {
+                loggedDefer = true;
+                LOG("skin: deferred destruction of %d old skin asset(s) until next scene change", released);
+            }
+        } else {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG("skin: released %d old skin asset(s)", released);
+            }
+        }
+    }
 }
 
 // Loads <mod folder>/skin.zip (or the bytes given) into textures. Main thread.
@@ -326,42 +641,36 @@ static bool loadPack(const uint8_t* zip, uint32_t n, SkinResult* res) {
         }
     }
     if (ok) {
+        releaseLoadedPack();
         for (int i = 0; i < SK_FILE_COUNT; i++) g_tex[i].set(i < SK_SND_CLICK ? tex[i] : nullptr);
         g_info = p;
         for (int i = 0; i < SK_FILE_COUNT; i++) g_info.files[i].data = nullptr;  // freed below
         snprintf(g_name, sizeof g_name, "%s", p.name[0] ? p.name : "Phira skin");
         snprintf(g_author, sizeof g_author, "%s", p.author);
+        g_infoSounds = p.files[SK_SND_CLICK].data || p.files[SK_SND_DRAG].data || p.files[SK_SND_FLICK].data;
+        g_loadGen++;
         // hit effect frames: cols x rows, left to right, top to bottom
-        for (int i = 0; i < g_frameN; i++) g_frames[i].clear();
-        g_frameN = 0;
         const SkinBlob& fx = p.files[SK_HIT_FX];
         int cols = p.hitFxCols, rows = p.hitFxRows;
-        // frames on whole pixels: a size that does not divide (4096 / 7) leaves frames a pixel apart in size, never
-        // a rect outside the picture
-        int bad = 0;
-        for (int r = 0; r < rows && g_frameN < 256; r++)
-            for (int c = 0; c < cols && g_frameN < 256; c++) {
-                int x0 = c * fx.w / cols, x1 = (c + 1) * fx.w / cols;
-                int y0 = r * fx.h / rows, y1 = (r + 1) * fx.h / rows;  // from the top
-                Rect rc{(float)x0, (float)(fx.h - y1), (float)(x1 - x0), (float)(y1 - y0)};
-                Obj* s = spriteSafe(tex[SK_HIT_FX], rc, Vec2{0.5f, 0.5f}, 100.f);
-                if (!s) {
-                    bad++;
-                    continue;
-                }
-                g_frames[g_frameN++].set(keep(s));
-            }
-        if (bad) LOG("skin: %d of %d hit effect frames could not be made", bad, cols * rows);
-        for (int i = 0; i < 2; i++) g_bodyTex[i].clear();
-        for (int i = 0; i < g_mapN; i++) g_map[i].from.clear(), g_map[i].to.clear();
-        g_mapN = 0;  // a new pack: new sprites
-        for (int i = 0; i < g_siN; i++) g_si[i].s.clear();
-        g_siN = 0;
-        for (float& p : g_ppu) p = 0;
+        g_frameN = cutFrames(tex[SK_HIT_FX], fx.w, fx.h, cols, rows, g_frames, 256);
         g_loaded = true;
         LOG("skin: '%s' by '%s' loaded, hit fx %dx%d (%d frames, %.2f s, scale %.2f), hold atlas %d/%d, mh %d/%d",
             g_name, g_author, cols, rows, g_frameN, p.hitFxDuration, p.hitFxScale, p.holdTop, p.holdBottom,
             p.holdTopMH, p.holdBottomMH);
+    } else {
+        int dropped = 0;
+        for (int i = 0; i < SK_SND_CLICK; i++)
+            if (alive(tex[i])) {
+                destroy(tex[i]);
+                dropped++;
+            }
+        if (dropped > 0) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG("skin: released %d partial texture(s) from failed load", dropped);
+            }
+        }
     }
     if (ok) skinSoundsLoad(p);  // decoded while the pack's files are still here
     skinPackFree(&p);
@@ -403,6 +712,27 @@ static Obj* mapped(Obj* s) {
         if (g_map[i].rt == s) return nullptr;  // already ours
     }
     return nullptr;
+}
+// Every SpriteRenderer.sprite set in the game passes the engine call (icall) below: a game note sprite we already
+// know becomes the skin's right there. The scans only have to learn each sprite once; whatever the game sets later
+// (a reused note, a multi-hit switch, a hold's parts) can no longer slip through between two scans (1.5.57).
+typedef void (*SetSpriteFn)(Obj*, Obj*);
+static SetSpriteFn orig_setSprite = nullptr;
+static int g_swapsAtSource = 0;
+static void setSpriteRaw(Obj* sr, Obj* sprite) {
+    if (orig_setSprite) orig_setSprite(sr, sprite);
+    else if (S.srSetSprite) callm<void>(S.srSetSprite, sr, sprite);
+}
+static void hk_setSprite(Obj* sr, Obj* sprite) {
+    if (!g_restoring && sprite && g_mapN && skinActive()) {
+        Obj* to = mapped(sprite);
+        if (to) {
+            sprite = to;
+            g_swapsAtSource++;
+            markPackUsed();
+        }
+    }
+    orig_setSprite(sr, sprite);
 }
 static bool isStandIn(Obj* s);
 static bool known(Obj* s) {
@@ -448,6 +778,11 @@ static Obj* bodyTexture(int ti, int rows, int bot, int top) {
     callm<void>(S.setPixels, tex, out);
     callm<void>(S.texApply, tex);
     keep(tex);
+    if (g_bodyTex[slot].h) {
+        Obj* prev = (Obj*)g_bodyTex[slot].get();
+        if (alive(prev) && g_oldBodyN < 16) g_oldBodyTex[g_oldBodyN++].set(prev);
+        else if (alive(prev)) retireHandle(g_bodyTex[slot], activeSceneHandle());
+    }
     g_bodyTex[slot].set(tex);
     g_bodyRows[slot] = rows;
     LOG("skin: hold%s body: middle %d rows -> %d rows (%dx%d)", slot ? " (multi-hit)" : "", mid, rows, W, rows);
@@ -571,6 +906,11 @@ static void learn(Obj* orig, int role, bool mh) {
 // the game's multi-hit sprites of this level (read from the judge lines before they get ours)
 static Handle g_hl[5];
 static Obj* g_hlRaw[5];  // the same, raw (see MapE)
+static void clearLevelRefs() {
+    for (Handle& h : g_hl) h.clear();
+    for (Obj*& h : g_hlRaw) h = nullptr;
+    g_endOrig.clear();
+}
 Obj* skinOriginalSprite(Obj* sprite) {
     for (int i=0;i<g_mapN;i++)
         if (g_map[i].rt==sprite && alive(g_map[i].rf)) return g_map[i].rf;
@@ -641,9 +981,21 @@ static int holdRole(Obj* s) {  // a hold sprite's part, by its name (Hold_Head /
 static void fixSlot(Obj** slot, int kind) {  // kind: 0 tap, 1 drag, 2 flick, 3 hold
     Obj* s = *slot;
     if (!s) return;
-    if (!known(s)) learn(s, kind < 3 ? kind : holdRole(s), isHL(s));
+    for (int i = 0; i < g_mapN; i++) {
+        if (g_map[i].rt == s) return;
+        if (g_map[i].rf == s) {
+            *slot = g_map[i].rt;
+            markPackUsed();
+            return;
+        }
+    }
+    if (isStandIn(s)) return;
+    learn(s, kind < 3 ? kind : holdRole(s), isHL(s));
     Obj* to = mapped(s);
-    if (to) *slot = to;
+    if (to) {
+        *slot = to;
+        markPackUsed();
+    }
 }
 // a multi-hit hold head / body: the game's HoldHL0 / HoldHL1 or our stand-in for them
 static bool mhHoldSprite(Obj* s) {
@@ -683,119 +1035,48 @@ static void swapRenderer(Obj* sr, int role) {
     if (!alive(sr)) return;
     Obj* s = callm<Obj*>(S.srGetSprite, sr);
     if (!s) return;
-    if (!known(s)) learn(s, role, isHL(s));
+    for (int i = 0; i < g_mapN; i++) {
+        if (g_map[i].rt == s) return;
+        if (g_map[i].rf == s) {
+            callm<void>(S.srSetSprite, sr, g_map[i].rt);
+            markPackUsed();
+            return;
+        }
+    }
+    if (isStandIn(s)) return;
+    learn(s, role, isHL(s));
     Obj* to = mapped(s);
-    if (to) callm<void>(S.srSetSprite, sr, to);
+    if (to) {
+        callm<void>(S.srSetSprite, sr, to);
+        markPackUsed();
+    }
 }
 
-static int g_lastCount = -1, g_diag = 0;  // g_diag: note diagnostics logged this level
+static int g_lastN[4] = {-1, -1, -1, -1}, g_diag = 0;  // g_diag: note diagnostics logged this level
+static Handle g_lastList[4];                           // List<T> instances seen last frame (detect replacement)
+static int g_lastLoadGen = -1;
+bool af2024OwnsNotes();  // the 2024 show supplies its own note sprites and hit effects
 static float g_nextScan = 0;
 // full scans in a row that changed nothing: once the level has settled, the safety rescan slows down (1.2.0 and
 // older rescanned every note whenever the note count changed, i.e. on nearly every frame of a dense part, since
 // judged notes leave the lists)
 static int g_stableScans = 0;
+// settled safety rescan spread over frames (walks each list backwards so removals never skip unvisited notes)
+static bool g_sweepActive = false;
+static int g_sweepList = 0, g_sweepIdx = -1, g_sweepMapBefore = 0;
 static Handle g_pc;
-static void scanNotes(bool force) {
-    Obj* pc = (Obj*)g_pc.get();
-    Obj* jc = alive(pc) ? fld<Obj*>(pc, S.pcJc) : nullptr;
-    Obj* num = alive(jc) ? fld<Obj*>(jc, S.jcNum) : nullptr;
-    if (!alive(num)) return;
-    Obj** e[4];
-    int n[4], total = 0;
-    for (int i = 0; i < 4; i++) {
-        n[i] = listView(fld<Obj*>(num, S.numLists[i]), &e[i]);
-        total += n[i];
+
+static void captureHL(Obj** lines, int nl) {
+    if (nl <= 0 || !alive(lines[0])) return;
+    for (int k = 0; k < 5; k++) {
+        Obj* o = S.jlHL[k] >= 0 ? fld<Obj*>(lines[0], S.jlHL[k]) : nullptr;
+        if (!g_hl[k].h && o && !strcmp(il2cpp_class_get_name(il2cpp_object_get_class(o)), "Sprite") && !mapped(o) &&
+            !known(o))
+            g_hl[k].set(o), g_hlRaw[k] = o;
     }
-    // only new notes need the skin (the level's first frames, a practice reseed); judged ones just leave
-    bool grew = total > g_lastCount;
-    g_lastCount = total;
-    if (!force && !grew) return;
-    PerfScope ps(PF_SKIN_SCAN);
-    int mapBefore = g_mapN;
-    // the game's multi-hit sprites (judge line fields), remembered before the lines get ours
-    Obj** lines = nullptr;
-    int nl = listView(fld<Obj*>(jc, S.jcLines), &lines);
+}
+static void applyLineHL(Obj** lines, int nl) {
     static const int hlRoles[5] = {R_CLICK, R_DRAG, R_FLICK, R_HEAD, R_BODY};
-    if (nl > 0 && alive(lines[0]))
-        for (int k = 0; k < 5; k++) {
-            Obj* o = S.jlHL[k] >= 0 ? fld<Obj*>(lines[0], S.jlHL[k]) : nullptr;
-            if (!g_hl[k].h && o && !strcmp(il2cpp_class_get_name(il2cpp_object_get_class(o)), "Sprite") && !mapped(o) &&
-                !known(o))
-                g_hl[k].set(o), g_hlRaw[k] = o;
-        }
-    // plain notes first (they set each kind's scale), then the multi-hit sprites, then once more for those
-    for (int pass = 0; pass < 2; pass++) {
-    int before = g_mapN;    const int srOff[3] = {S.ccSR, S.dcSR, S.fcSR};
-    const int lists[3] = {0, 1, 3};  // click, drag, flick lists (2 = holds)
-    for (int t = 0; t < 3; t++)
-        for (int i = 0; i < n[lists[t]]; i++) {
-            Obj* note = e[lists[t]][i];
-            if (!alive(note)) continue;
-            Obj* sr = srOff[t] >= 0 ? fld<Obj*>(note, srOff[t]) : nullptr;
-            if (!alive(sr)) sr = getComponent(gameObject(note), S.SR);  // field not set yet: the renderer itself
-            if (!alive(sr)) {
-                Il2CppArray* rs = componentsInChildren(gameObject(note), S.SR);
-                sr = rs && rs->max_length ? (Obj*)arrayData(rs)[0] : nullptr;
-            }
-            if (g_diag < 3 && i == 0 && alive(sr)) {
-                g_diag++;
-                Obj* s = alive(sr) ? callm<Obj*>(S.srGetSprite, sr) : nullptr;
-                char sn[64] = "-";
-                if (s) objName(s, sn, sizeof sn);
-                float ns = -1;  // the game's 按键大小 (GameInformation.noteScale) and what it does to a note
-                if (S.giNoteScale >= 0 && S.giMain) {
-                    Obj* gi = nullptr;
-                    il2cpp_field_static_get_value(S.giMain, &gi);
-                    if (gi) ns = fld<float>(gi, S.giNoteScale);
-                }
-                Vec3 ls = alive(sr) ? callm<Vec3>(S.lossy, goTransform(gameObject(sr))) : Vec3{0, 0, 0};
-                int dm = alive(sr) && S.srDrawMode ? callm<int>(S.srDrawMode, sr) : -1;
-                Vec2 sz = alive(sr) && S.srSize ? callm<Vec2>(S.srSize, sr) : Vec2{0, 0};
-                LOG("skin: %s note: renderer field %s, renderer %s, sprite '%s', noteScale %.3f, renderer scale %.3f x %.3f, "
-                    "drawMode %d size %.3f x %.3f",
-                    t == 0 ? "tap" : t == 1 ? "drag" : "flick", srOff[t] >= 0 && fld<Obj*>(note, srOff[t]) ? "set" : "EMPTY",
-                    alive(sr) ? "found" : "MISSING", sn, ns, ls.x, ls.y, dm, sz.x, sz.y);
-            }
-            swapRenderer(sr, t);
-            fixFields(note, t);
-        }
-    for (int i = 0; i < n[2]; i++) {
-        Obj* h = e[2][i];
-        if (!alive(h)) continue;
-        Obj* part[3] = {S.hHead >= 0 ? fld<Obj*>(h, S.hHead) : nullptr, S.hBody >= 0 ? fld<Obj*>(h, S.hBody) : nullptr,
-                        S.hEnd >= 0 ? fld<Obj*>(h, S.hEnd) : nullptr};
-        if (!alive(part[0]) || !alive(part[1]) || !alive(part[2])) {  // fields not set yet: by child name
-            Il2CppArray* rs = componentsInChildren(gameObject(h), S.SR);
-            int rn = rs ? (int)rs->max_length : 0;
-            for (int k = 0; k < rn; k++) {
-                Obj* r = (Obj*)arrayData(rs)[k];
-                char nm[64] = "";
-                objName(gameObject(r), nm, sizeof nm);
-                bool head = false, end = false;
-                for (char* c = nm; *c; c++) {
-                    if ((c[0] == 'H' || c[0] == 'h') && c[1] == 'e' && c[2] == 'a' && c[3] == 'd') head = true;
-                    if ((c[0] == 'E' || c[0] == 'e') && c[1] == 'n' && c[2] == 'd') end = true;
-                }
-                int slot = head ? 0 : end ? 2 : 1;
-                if (!alive(part[slot])) part[slot] = r;
-                static int hl = 0;
-                if (hl < 4) {
-                    hl++;
-                    LOG("skin: hold renderer %d '%s' -> %s", k, nm, slot == 0 ? "head" : slot == 2 ? "end" : "body");
-                }
-            }
-        }
-        swapRenderer(part[0], R_HEAD);
-        swapRenderer(part[1], R_BODY);
-        swapRenderer(part[2], R_END);
-        bool mh = false;
-        fixFields(h, 3, &mh);
-        Obj* tail = holdTail(mh);  // a hold already on screen: its tail renderer too
-        if (tail && alive(part[2]) && callm<Obj*>(S.srGetSprite, part[2]) && callm<Obj*>(S.srGetSprite, part[2]) != tail)
-            callm<void>(S.srSetSprite, part[2], tail);
-        static int mhLogged = 0;
-        if (mh && tail && mhLogged++ < 1) LOG("skin: multi-hit hold gets hold_mh.png's tail");
-    }
     for (int k = 0; k < 5; k++)
         if (g_hl[k].h) learn((Obj*)g_hl[k].get(), hlRoles[k], true);
     // future notes take the skin's multi-hit sprites straight from the lines
@@ -805,25 +1086,242 @@ static void scanNotes(bool force) {
             if (S.jlHL[k] < 0) continue;
             Obj* o = fld<Obj*>(lines[l], S.jlHL[k]);
             Obj* to = o ? mapped(o) : nullptr;
-            if (to) fld<Obj*>(lines[l], S.jlHL[k]) = to;
+            if (to) {
+                fld<Obj*>(lines[l], S.jlHL[k]) = to;
+                markPackUsed();
+            }
         }
     }
-    if (g_mapN == before) break;
+}
+static void skinPlainNote(Obj* note, int t, int srOff, bool allowDiag) {
+    if (!alive(note)) return;
+    Obj* sr = srOff >= 0 ? fld<Obj*>(note, srOff) : nullptr;
+    if (!alive(sr)) sr = getComponent(gameObject(note), S.SR);  // field not set yet: the renderer itself
+    if (!alive(sr)) {
+        Il2CppArray* rs = componentsInChildren(gameObject(note), S.SR);
+        sr = rs && rs->max_length ? (Obj*)arrayData(rs)[0] : nullptr;
+    }
+    if (allowDiag && g_diag < 3 && alive(sr)) {
+        g_diag++;
+        Obj* s = alive(sr) ? callm<Obj*>(S.srGetSprite, sr) : nullptr;
+        char sn[64] = "-";
+        if (s) objName(s, sn, sizeof sn);
+        float ns = -1;  // the game's 按键大小 (GameInformation.noteScale) and what it does to a note
+        if (S.giNoteScale >= 0 && S.giMain) {
+            Obj* gi = nullptr;
+            il2cpp_field_static_get_value(S.giMain, &gi);
+            if (gi) ns = fld<float>(gi, S.giNoteScale);
+        }
+        Vec3 ls = alive(sr) ? callm<Vec3>(S.lossy, goTransform(gameObject(sr))) : Vec3{0, 0, 0};
+        int dm = alive(sr) && S.srDrawMode ? callm<int>(S.srDrawMode, sr) : -1;
+        Vec2 sz = alive(sr) && S.srSize ? callm<Vec2>(S.srSize, sr) : Vec2{0, 0};
+        LOG("skin: %s note: renderer field %s, renderer %s, sprite '%s', noteScale %.3f, renderer scale %.3f x %.3f, "
+            "drawMode %d size %.3f x %.3f",
+            t == 0 ? "tap" : t == 1 ? "drag" : "flick", srOff >= 0 && fld<Obj*>(note, srOff) ? "set" : "EMPTY",
+            alive(sr) ? "found" : "MISSING", sn, ns, ls.x, ls.y, dm, sz.x, sz.y);
+    }
+    swapRenderer(sr, t);
+    fixFields(note, t);
+}
+static void skinHoldNote(Obj* h) {
+    if (!alive(h)) return;
+    Obj* part[3] = {S.hHead >= 0 ? fld<Obj*>(h, S.hHead) : nullptr, S.hBody >= 0 ? fld<Obj*>(h, S.hBody) : nullptr,
+                    S.hEnd >= 0 ? fld<Obj*>(h, S.hEnd) : nullptr};
+    if (!alive(part[0]) || !alive(part[1]) || !alive(part[2])) {  // fields not set yet: by child name
+        Il2CppArray* rs = componentsInChildren(gameObject(h), S.SR);
+        int rn = rs ? (int)rs->max_length : 0;
+        for (int k = 0; k < rn; k++) {
+            Obj* r = (Obj*)arrayData(rs)[k];
+            char nm[64] = "";
+            objName(gameObject(r), nm, sizeof nm);
+            bool head = false, end = false;
+            for (char* c = nm; *c; c++) {
+                if ((c[0] == 'H' || c[0] == 'h') && c[1] == 'e' && c[2] == 'a' && c[3] == 'd') head = true;
+                if ((c[0] == 'E' || c[0] == 'e') && c[1] == 'n' && c[2] == 'd') end = true;
+            }
+            int slot = head ? 0 : end ? 2 : 1;
+            if (!alive(part[slot])) part[slot] = r;
+            static int hl = 0;
+            if (hl < 4) {
+                hl++;
+                LOG("skin: hold renderer %d '%s' -> %s", k, nm, slot == 0 ? "head" : slot == 2 ? "end" : "body");
+            }
+        }
+    }
+    swapRenderer(part[0], R_HEAD);
+    swapRenderer(part[1], R_BODY);
+    swapRenderer(part[2], R_END);
+    bool mh = false;
+    fixFields(h, 3, &mh);
+    Obj* tail = holdTail(mh);  // a hold already on screen: its tail renderer too
+    if (tail && alive(part[2])) {
+        Obj* cur = callm<Obj*>(S.srGetSprite, part[2]);
+        if (cur && cur != tail) {
+            callm<void>(S.srSetSprite, part[2], tail);
+            markPackUsed();
+        }
+    }
+    static int mhLogged = 0;
+    if (mh && tail && mhLogged++ < 1) LOG("skin: multi-hit hold gets hold_mh.png's tail");
+}
+static void scanNotesFull(Obj* jc, Obj** e[4], const int n[4], int total) {
+    int mapBefore = g_mapN;
+    // the game's multi-hit sprites (judge line fields), remembered before the lines get ours
+    Obj** lines = nullptr;
+    int nl = listView(fld<Obj*>(jc, S.jcLines), &lines);
+    captureHL(lines, nl);
+    // plain notes first (they set each kind's scale), then the multi-hit sprites, then once more for those
+    const int srOff[3] = {S.ccSR, S.dcSR, S.fcSR};
+    const int lists[3] = {0, 1, 3};  // click, drag, flick lists (2 = holds)
+    for (int pass = 0; pass < 2; pass++) {
+        int before = g_mapN;
+        for (int t = 0; t < 3; t++)
+            for (int i = 0; i < n[lists[t]]; i++) skinPlainNote(e[lists[t]][i], t, srOff[t], i == 0);
+        for (int i = 0; i < n[2]; i++) skinHoldNote(e[2][i]);
+        applyLineHL(lines, nl);
+        if (g_mapN == before) break;
     }
     static int logged = 0;
-    if (logged++ < 3) LOG("skin: %d notes skinned (%d sprite pairs)", total, g_mapN);
+    if (logged++ < 3) LOG("skin: %d notes skinned (%d sprite pairs, %d set by the game turned into the skin's so far)", total,
+                          g_mapN, g_swapsAtSource);
     g_stableScans = g_mapN == mapBefore && !g_deferred ? g_stableScans + 1 : 0;
+}
+static void scanNotes(bool timerDue, bool forceFull) {
+    if (af2024OwnsNotes()) return;
+    Obj* pc = (Obj*)g_pc.get();
+    Obj* jc = alive(pc) ? fld<Obj*>(pc, S.pcJc) : nullptr;
+    Obj* num = alive(jc) ? fld<Obj*>(jc, S.jcNum) : nullptr;
+    if (!alive(num)) return;
+    Obj** e[4];
+    int n[4], total = 0;
+    bool grew = false, listChanged = false;
+    for (int i = 0; i < 4; i++) {
+        Obj* lo = fld<Obj*>(num, S.numLists[i]);
+        n[i] = listView(lo, &e[i]);
+        total += n[i];
+        if (n[i] > g_lastN[i]) grew = true;
+        if (g_lastList[i].get() != lo) {
+            listChanged = true;
+            g_lastList[i].set(lo);
+        }
+        g_lastN[i] = n[i];
+    }
+    if (g_lastLoadGen != g_loadGen) {
+        g_lastLoadGen = g_loadGen;
+        g_stableScans = 0;
+        forceFull = true;
+    }
+    // only new notes, list replacements, or unsettled scans need an immediate full walk; judged notes just leave
+    if (forceFull || grew || listChanged || (timerDue && g_stableScans < 3)) {
+        g_sweepActive = false;
+        if ((grew || listChanged) && g_stableScans >= 3) g_nextScan = 5.f;
+        PerfScope ps(PF_SKIN_SCAN);
+        scanNotesFull(jc, e, n, total);
+        return;
+    }
+    if (timerDue && !g_sweepActive) {
+        g_sweepActive = true;
+        g_sweepList = 0;
+        g_sweepIdx = -1;
+        g_sweepMapBefore = g_mapN;
+    }
+    if (!g_sweepActive) return;
+    PerfScope ps(PF_SKIN_SCAN);
+    static const int order[4] = {0, 1, 3, 2};
+    const int srOff[3] = {S.ccSR, S.dcSR, S.fcSR};
+    int budget = 128;
+    int mapBefore = g_mapN;
+    g_deferred = false;
+    while (g_sweepList < 4 && budget > 0) {
+        int li = order[g_sweepList];
+        int cnt = n[li];
+        if (g_sweepIdx < 0 || g_sweepIdx >= cnt) g_sweepIdx = cnt - 1;
+        while (g_sweepIdx >= 0 && budget > 0) {
+            Obj* note = e[li][g_sweepIdx--];
+            if (li == 2) {
+                skinHoldNote(note);
+                budget -= 2;
+            } else {
+                int t = li == 3 ? 2 : li;
+                skinPlainNote(note, t, srOff[t], false);
+                budget--;
+            }
+        }
+        if (g_sweepIdx < 0) {
+            g_sweepList++;
+            g_sweepIdx = -1;
+        }
+    }
+    if (g_mapN != mapBefore || g_deferred) {
+        g_sweepActive = false;
+        g_stableScans = 0;
+        g_nextScan = 1.f;
+        scanNotesFull(jc, e, n, total);
+        return;
+    }
+    if (g_sweepList >= 4) {
+        Obj** lines = nullptr;
+        int nl = listView(fld<Obj*>(jc, S.jcLines), &lines);
+        captureHL(lines, nl);
+        applyLineHL(lines, nl);
+        g_sweepActive = false;
+        g_nextScan = 5.f;
+        if (g_mapN != g_sweepMapBefore || g_deferred) {
+            g_stableScans = 0;
+            g_nextScan = 1.f;
+            scanNotesFull(jc, e, n, total);
+        } else {
+            g_stableScans++;
+        }
+    }
 }
 void skinRefreshNotes() {
     if (!skinActive()) return;
     g_stableScans = 0;  // new note objects: watch closely again for a moment
-    scanNotes(true);
+    g_sweepActive = false;
+    g_nextScan = 1.f;
+    scanNotes(true, true);
 }
+
+static void restoreRenderer(Obj* sr) {
+    if (!alive(sr) || !S.srGetSprite) return;
+    Obj* cur = callm<Obj*>(S.srGetSprite, sr);
+    if (!cur) return;
+    Obj* orig = skinOriginalSprite(cur);
+    if (orig && orig != cur) setSpriteRaw(sr, orig);
+}
+
+static void restoreNoteFields(Obj* note) {
+    if (!alive(note)) return;
+    const SpriteFields* f = spriteFields(il2cpp_object_get_class(note));
+    for (int i = 0; f && i < f->n; i++) {
+        if (!f->arr[i]) {
+            Obj*& slot = fld<Obj*>(note, f->off[i]);
+            if (slot) {
+                Obj* orig = skinOriginalSprite(slot);
+                if (orig && orig != slot) slot = orig;
+            }
+            continue;
+        }
+        Il2CppArray* a = fld<Il2CppArray*>(note, f->off[i]);
+        Obj** s = a ? (Obj**)arrayData(a) : nullptr;
+        for (uintptr_t j = 0; a && j < a->max_length && j < 16; j++) {
+            if (s[j]) {
+                Obj* orig = skinOriginalSprite(s[j]);
+                if (orig && orig != s[j]) s[j] = orig;
+            }
+        }
+    }
+}
+
+static bool isLevelAlive() { return alive((Obj*)g_pc.get()); }
 
 // ---- hit effects ----
 struct Fx {
     Handle sr;      // the game's own effect sprite renderer, now showing our frames
     Handle go;      // the effect object: whatever else renders under it (its sparks, made after the clone) is hidden
+    Handle tr;      // main renderer's transform, cached at clone time
+    Handle origSprite;  // the game's original effect sprite, restored if detached early
     float born;
     Color c;
     bool good;
@@ -834,15 +1332,101 @@ struct Fx {
 static Fx g_fx[96];
 static int g_fxNext = 0;
 static int g_fxLive = 0;  // effects on screen at the last tick (0: fxTick has nothing to do)
+static void fxClearAll() {
+    for (Fx& f : g_fx) {
+        f.sr.clear();
+        f.go.clear();
+        f.tr.clear();
+        f.origSprite.clear();
+        f.rs.clear();
+    }
+    g_fxLive = 0;
+}
+static void fxDetachAll() {
+    for (Fx& f : g_fx) {
+        Obj* sr = (Obj*)f.sr.get();
+        if (alive(sr)) {
+            if (S.rEnabled) callm<void>(S.rEnabled, sr, false);
+            Obj* orig = (Obj*)f.origSprite.get();
+            setSpriteRaw(sr, alive(orig) ? orig : nullptr);
+        }
+    }
+    fxClearAll();
+}
 static int g_inLevelFrames = 0;  // frames since the level started (clone logging only during play)
 static Handle g_setting;          // the settings scene (its delay preview gets the skin too)
+
+static bool isSettingAlive() { return alive((Obj*)g_setting.get()); }
+
+// Put every active note controller, note renderer, judge line HL field, and settings preview renderer back
+// on the game's original sprite before releasing the outgoing skin pack (C3).
+static void restoreLevelHolders() {
+    if (!S.ok || (g_mapN == 0 && !g_endOrig.h)) return;
+    Obj* pc = (Obj*)g_pc.get();
+    if (alive(pc)) {
+        Obj* jc = fld<Obj*>(pc, S.pcJc);
+        if (alive(jc)) {
+            Obj** lines = nullptr;
+            int nl = listView(fld<Obj*>(jc, S.jcLines), &lines);
+            for (int l = 0; l < nl; l++) {
+                if (!alive(lines[l])) continue;
+                for (int k = 0; k < 5; k++) {
+                    if (S.jlHL[k] < 0) continue;
+                    Obj* cur = fld<Obj*>(lines[l], S.jlHL[k]);
+                    Obj* orig = cur ? skinOriginalSprite(cur) : nullptr;
+                    if (orig && orig != cur) fld<Obj*>(lines[l], S.jlHL[k]) = orig;
+                }
+            }
+            Obj* num = fld<Obj*>(jc, S.jcNum);
+            if (alive(num)) {
+                const int srOff[4] = {S.ccSR, S.dcSR, -1, S.fcSR};
+                for (int li = 0; li < 4; li++) {
+                    Obj** notes = nullptr;
+                    int cnt = listView(fld<Obj*>(num, S.numLists[li]), &notes);
+                    for (int i = 0; i < cnt; i++) {
+                        Obj* note = notes[i];
+                        if (!alive(note)) continue;
+                        restoreNoteFields(note);
+                        if (li == 2) {
+                            Obj* parts[3] = {S.hHead >= 0 ? fld<Obj*>(note, S.hHead) : nullptr,
+                                             S.hBody >= 0 ? fld<Obj*>(note, S.hBody) : nullptr,
+                                             S.hEnd >= 0 ? fld<Obj*>(note, S.hEnd) : nullptr};
+                            for (Obj* r : parts) restoreRenderer(r);
+                            Il2CppArray* rs = componentsInChildren(gameObject(note), S.SR);
+                            int rn = rs ? (int)rs->max_length : 0;
+                            for (int k = 0; k < rn; k++) restoreRenderer((Obj*)arrayData(rs)[k]);
+                        } else {
+                            Obj* sr = srOff[li] >= 0 ? fld<Obj*>(note, srOff[li]) : nullptr;
+                            restoreRenderer(sr);
+                            Obj* sr2 = getComponent(gameObject(note), S.SR);
+                            if (sr2 != sr) restoreRenderer(sr2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Obj* st = (Obj*)g_setting.get();
+    if (alive(st) && S.setNote >= 0) {
+        Obj* o = fld<Obj*>(st, S.setNote);
+        if (alive(o)) {
+            const char* cn = il2cpp_class_get_name(il2cpp_object_get_class(o));
+            Obj* go = !strcmp(cn, "GameObject") ? o : gameObject(o);
+            Obj* sr = getComponent(go, S.SR);
+            restoreRenderer(sr);
+            Il2CppArray* rs = componentsInChildren(go, S.SR);
+            int rn = rs ? (int)rs->max_length : 0;
+            for (int k = 0; k < rn; k++) restoreRenderer((Obj*)arrayData(rs)[k]);
+        }
+    }
+}
 
 // The game's effect keeps its renderer (layer, material, camera all stay right: a renderer of our own drew nothing,
 // 0.27.1): only its sprite, colour and size are ours, set again every frame after the game's animation.
 void skinOnClone(Obj* src, Obj* clone) {
     // Every Instantiate passes here (materials too, while scenes load): compare pointers only, nothing else is
     // touched unless src is one of the two effect prefabs (0.26.0 called gameObject() on anything -> black screen)
-    if (!skinActive() || !g_frameN || !src || !clone) return;
+    if (!skinActive() || !g_frameN || !src || !clone || af2024OwnsNotes()) return;
     Obj* pc = (Obj*)g_pc.get();
     bool good = false, perf = false;
     if (pc) {
@@ -882,6 +1466,8 @@ void skinOnClone(Obj* src, Obj* clone) {
     Il2CppArray* rs = componentsInChildren(go, S.Renderer);
     int n = rs ? (int)rs->max_length : 0;
     Obj* main = nullptr;
+    Obj* mainTr = nullptr;
+    Obj* mainOrigSp = nullptr;
     float width = 0;
     Vec3 ls0{1, 1, 1}, lossy{1, 1, 1};
     Color c = g_info.hitFxTinted ? argb(good ? g_info.colorGood : g_info.colorPerfect) : Color{1, 1, 1, 1};
@@ -900,6 +1486,8 @@ void skinOnClone(Obj* src, Obj* clone) {
                 if (S.trGetLocal) ls0 = callm<Vec3>(S.trGetLocal, tr);
                 if (ppu > 0) width = o.w / ppu * lossy.x;
                 main = r;
+                mainTr = tr;
+                mainOrigSp = s;
             } else {
                 callm<void>(S.rEnabled, r, false);  // any other sprite of the effect
             }
@@ -922,6 +1510,8 @@ void skinOnClone(Obj* src, Obj* clone) {
     g_fxNext = (g_fxNext + 1) % 96;
     f.sr.set(main);
     f.go.set(go);
+    f.tr.set(mainTr);
+    f.origSprite.set(mainOrigSp);
     f.born = timeSinceLevelLoad();
     f.c = c;
     f.good = good;
@@ -930,8 +1520,9 @@ void skinOnClone(Obj* src, Obj* clone) {
     f.frames = 0;
     g_fxLive++;
     callm<void>(S.srSetSprite, main, (Obj*)g_frames[0].get());
+    markPackUsed();
     callm<void>(S.srSetColor, main, c);
-    if (S.trSetLocal) callm<void>(S.trSetLocal, goTransform(gameObject(main)), f.scale);
+    if (S.trSetLocal && mainTr) callm<void>(S.trSetLocal, mainTr, f.scale);
     static int logged = 0;
     if (logged++ < 2)
         LOG("skin: %s effect: its renderer shows our frames (game sprite %.3f wide, local scale %.3f -> %.3f; %d sprites, "
@@ -965,12 +1556,19 @@ static void fxTick() {
     if (!g_fxLive) return;
     PerfScope ps(PF_SKIN_FX);
     float now = timeSinceLevelLoad(), dur = g_info.hitFxDuration > 0 ? g_info.hitFxDuration : 0.5f;
+    bool hideSparks = g_info.hideParticles;
+    bool tintSparks = !hideSparks && g_info.hitFxTinted;
+    Color tintPerf = tintSparks ? sparkTint(false) : Color{1, 1, 1, 1};
+    Color tintGood = tintSparks ? sparkTint(true) : Color{1, 1, 1, 1};
     int live = 0;
     for (Fx& f : g_fx) {
         if (!f.sr.h) continue;
         Obj* sr = (Obj*)f.sr.get();
         if (!alive(sr)) {
             f.sr.clear();
+            f.go.clear();
+            f.tr.clear();
+            f.origSprite.clear();
             f.rs.clear();
             continue;
         }
@@ -978,38 +1576,85 @@ static void fxTick() {
         if (i >= g_frameN) {
             callm<void>(S.rEnabled, sr, false);
             f.sr.clear();
+            f.go.clear();
+            f.tr.clear();
+            f.origSprite.clear();
             f.rs.clear();
             continue;
         }
         live++;
         if (i < 0) i = 0;
         // the game's own sparks (spawned by the effect after it was cloned): in the skin's colours (hidden with
-        // hideParticles). The renderer list (a new managed array each time: 1.2.0 asked every frame for every effect)
-        // is looked up again on frames 0, 1, 2, 4, 8, 16, 32 of the effect; in between the kept one is used.
+        // hideParticles). The renderer list is looked up again on frames 0, 1, 2, 4, 8, 16, 32 of the effect;
+        // when only tinting (not hiding), non-discovery frames need no renderer scan at all.
         int fr = f.frames++;
         bool fresh = fr <= 2 || fr == 4 || fr == 8 || fr == 16 || fr == 32;
-        Il2CppArray* rs = nullptr;
-        if (fresh) {
-            Obj* go = (Obj*)f.go.get();
-            rs = alive(go) ? componentsInChildren(go, S.Renderer) : nullptr;
-            if (rs) f.rs.set(rs);
-        } else {
-            rs = (Il2CppArray*)f.rs.get();
-        }
-        for (uintptr_t k = 0; rs && k < rs->max_length; k++) {
-            Obj* r = (Obj*)arrayData(rs)[k];
-            if (!r || r == sr || !alive(r)) continue;
-            if (g_info.hideParticles) callm<void>(S.rEnabled, r, false);  // the game may turn them on again
-            else if (fresh && g_info.hitFxTinted) critTintRenderer(r, sparkTint(f.good));  // the material stays ours
+        if (hideSparks || (tintSparks && fresh)) {
+            Il2CppArray* rs = nullptr;
+            if (fresh) {
+                Obj* go = (Obj*)f.go.get();
+                rs = alive(go) ? componentsInChildren(go, S.Renderer) : nullptr;
+                if (rs && hideSparks) f.rs.set(rs);
+            } else {
+                rs = (Il2CppArray*)f.rs.get();
+            }
+            if (rs) {
+                Obj** arr = (Obj**)arrayData(rs);
+                uintptr_t rn = rs->max_length;
+                if (hideSparks) {
+                    for (uintptr_t k = 0; k < rn; k++) {
+                        Obj* r = arr[k];
+                        if (r && r != sr && alive(r)) callm<void>(S.rEnabled, r, false);  // the game may turn them on again
+                    }
+                } else {
+                    Color tk = f.good ? tintGood : tintPerf;
+                    for (uintptr_t k = 0; k < rn; k++) {
+                        Obj* r = arr[k];
+                        if (r && r != sr && alive(r)) critTintRenderer(r, tk);  // the material stays ours
+                    }
+                }
+            }
         }
         callm<void>(S.srSetSprite, sr, (Obj*)g_frames[i].get());
         callm<void>(S.srSetColor, sr, f.c);  // after the game's fade animation
-        if (S.trSetLocal) callm<void>(S.trSetLocal, goTransform(gameObject(sr)), f.scale);
+        if (S.trSetLocal) {
+            Obj* tr = (Obj*)f.tr.get();
+            if (tr) callm<void>(S.trSetLocal, tr, f.scale);
+        }
     }
     g_fxLive = live;
 }
 // ---- the settings' delay preview: its note in the skin's tap look, its click effect (skinOnClone) and sounds ----
-static Handle g_uiTap;  // the skin's tap image as a UI sprite
+static Handle g_uiTap;      // the skin's tap image as a UI sprite
+static Handle g_uiTapOrig;  // the game's original UI sprite for the delay preview note
+static void uiTapRestoreOnly() {
+    Obj* s = (Obj*)g_uiTap.get();
+    if (!s) {
+        g_uiTapOrig.clear();
+        return;
+    }
+    Obj* st = (Obj*)g_setting.get();
+    if (alive(st) && S.setNote >= 0 && S.Image && S.imgGetSprite && S.imgSprite) {
+        Obj* o = fld<Obj*>(st, S.setNote);
+        if (alive(o)) {
+            const char* cn = il2cpp_class_get_name(il2cpp_object_get_class(o));
+            Obj* go = !strcmp(cn, "GameObject") ? o : gameObject(o);
+            Obj* img = getComponent(go, S.Image);
+            if (!img) {
+                Il2CppArray* a = componentsInChildren(go, S.Image);
+                img = a && a->max_length ? (Obj*)arrayData(a)[0] : nullptr;
+            }
+            if (alive(img) && callm<Obj*>(S.imgGetSprite, img) == s) {
+                Obj* orig = (Obj*)g_uiTapOrig.get();
+                callm<void>(S.imgSprite, img, alive(orig) ? orig : nullptr);
+            }
+        }
+    }
+    g_uiTapOrig.clear();
+}
+static int releaseUiTap(bool defer, int scene) {
+    return retireOrDestroyHandle(g_uiTap, defer, scene);
+}
 static void skinSettingFrame(void*) {
     Obj* st = (Obj*)g_setting.get();
     if (!st) return;
@@ -1033,10 +1678,17 @@ static void skinSettingFrame(void*) {
             Obj* tex = (Obj*)g_tex[SK_CLICK].get();
             float w = (float)g_info.files[SK_CLICK].w, h = (float)g_info.files[SK_CLICK].h;
             Obj* sp = alive(tex) ? spriteSafe(tex, Rect{0, 0, w, h}, Vec2{0.5f, 0.5f}, 100.f) : nullptr;
-    if (sp) g_uiTap.set(keep(sp));
+            if (sp) g_uiTap.set(keep(sp));
         }
         Obj* s = (Obj*)g_uiTap.get();
-        if (alive(s) && callm<Obj*>(S.imgGetSprite, img) != s) callm<void>(S.imgSprite, img, s);
+        if (alive(s)) {
+            Obj* cur = S.imgGetSprite ? callm<Obj*>(S.imgGetSprite, img) : nullptr;
+            if (cur != s) {
+                if (cur && !g_uiTapOrig.h) g_uiTapOrig.set(cur);
+                callm<void>(S.imgSprite, img, s);
+                markPackUsed();
+            }
+        }
         return;
     }
     // a world sprite: the same stand-in as a tap note's
@@ -1050,9 +1702,12 @@ static void skinSettingFrame(void*) {
 
 void skinSettingStart(Obj* setting) {
     if (!S.ok) return;
+    flushRetiredAssets();
     ensureLoaded();
     skinSoundsApply(skinActive());  // the preview's hit sound too
     g_setting.clear();
+    g_uiTapOrig.clear();
+    fxClearAll();
     if (!skinActive()) return;
     g_setting.set(setting);
     Obj* o = S.setNote >= 0 ? fld<Obj*>(setting, S.setNote) : nullptr;
@@ -1069,24 +1724,35 @@ static void skinFrame(void*) {
     if (!pc) return;
     if (!alive(pc)) {
         g_pc.clear();
+        for (Handle& h : g_lastList) h.clear();
+        g_sweepActive = false;
+        fxClearAll();
         return;
     }
     g_inLevelFrames++;
     fxTick();
-    g_nextScan -= unscaledDt();
-    bool force = g_nextScan <= 0;
-    if (force) g_nextScan = g_stableScans >= 3 ? 5.f : 1.f;  // settled: a safety rescan every 5 s only
-    scanNotes(force);
+    if (!g_sweepActive) g_nextScan -= unscaledDt();
+    bool timerDue = !g_sweepActive && g_nextScan <= 0;
+    if (timerDue && g_stableScans < 3) g_nextScan = 1.f;
+    scanNotes(timerDue, false);
 }
 
 void skinLevelStart(Obj* pc) {
     if (!S.ok) return;
+    flushRetiredAssets();
     ensureLoaded();
     g_pc.clear();
+    for (Handle& h : g_lastList) h.clear();
+    g_sweepActive = false;
+    fxClearAll();
     skinSoundsApply(skinActive());  // the skin's hit sounds, or the game's back
     if (!skinActive()) return;
     g_pc.set(pc);
-    g_lastCount = -1;
+    for (int i = 0; i < 4; i++) g_lastN[i] = -1;
+    g_sweepList = 0;
+    g_sweepIdx = -1;
+    g_sweepMapBefore = 0;
+    g_lastLoadGen = g_loadGen;
     g_nextScan = 0;
     g_inLevelFrames = 0;
     g_diag = 0;
@@ -1133,12 +1799,27 @@ static void imported(int status, const char* path, const char* name) {
     }
     uint8_t* b;
     uint32_t n;
-    if (!readAll(path, &b, &n)) {
+    bool readOk = readAll(path, &b, &n);
+    unlink(path);  // the picker's copy in the game's cache (one file per request since review 38)
+    if (!readOk) {
         LOG("skin: import: %s could not be read (empty, over 256 MiB, or unreadable)", name ? name : path);
         saveMessage(T("没能读取文件", "Could not read the file"), T("文件为空、太大（超过 256 MB）或无法读取。", "The file is empty, too big (over 256 MB) or unreadable."));
         return;
     }
     LOG("skin: import: %s, %u bytes", name ? name : path, n);
+    if (!libRead()) {
+        LOG("skin: import of %s aborted: skins/index.txt could not be read", name ? name : path);
+        saveMessage(T("没能保存皮肤包", "Could not keep the skin"),
+                    T("皮肤库索引暂时无法读取，请稍后再试。", "Skin library index could not be read; please try again later."));
+        free(b);
+        return;
+    }
+    if (g_libN >= kLibMax) {
+        LOG("skin: import of %s aborted: library full (%d/%d)", name ? name : path, g_libN, kLibMax);
+        saveMessage(T("没能保存皮肤包", "Could not keep the skin"), T("最多 16 个皮肤包，先删掉几个吧。", "16 packs at most: delete some first."));
+        free(b);
+        return;
+    }
     SkinResult res;
     char msg[700];
     if (!loadPack(b, n, &res)) {
@@ -1148,18 +1829,18 @@ static void imported(int status, const char* path, const char* name) {
         free(b);
         return;
     }
-    libRead();
     int id = libAdd(b, n, g_name, g_author);
     free(b);
     if (!id) {
         LOG("skin: import: %s read fine but could not be kept (%d of %d packs in the library)", name ? name : path, g_libN, kLibMax);
-        g_loaded = false;  // the textures are of a pack we could not keep
-        g_loadedId = 0;
+        releaseLoadedPack();  // the textures are of a pack we could not keep
+        skinSoundsUnload();
         saveMessage(T("没能保存皮肤包", "Could not keep the skin"), g_libN >= kLibMax ? T("最多 16 个皮肤包，先删掉几个吧。", "16 packs at most: delete some first.") : T("写入失败，存储空间可能不足。", "Writing failed; storage may be full."));
         return;
     }
     g_loadedId = id;
     g_failedId = 0;
+    skinLookFree();  // the preview starts over (a deleted pack's id may be this one)
     g_cfg.skin = true;
     g_cfg.skinId = id;
     g_cfg.critical = false;
@@ -1197,9 +1878,164 @@ bool skinLibEntry(int i, int* id, const char** name, const char** author) {
 int skinCurrent() { return g_cfg.skin ? g_cfg.skinId : 0; }
 bool skinBroken(int id) { return id && id == g_failedId && g_loadErr; }
 
+// ---- the panel's preview: a pack's pictures as UI sprites ----
+// The pack in use shares the level's textures and hit effect frames (nothing extra in memory). Any other pack is
+// decoded on its own (GPU-only textures) and dropped when another pack is previewed or the panel closes.
+static struct {
+    int id = -1, gen = -1;  // gen: g_loadGen while it shares the loaded pack, -1 = its own textures
+    int failed = 0;         // a pack that could not be read (not tried again on every page build)
+    Handle tex[SK_FILE_COUNT];
+    Handle spr[6];          // tap, drag, flick, hold head / body / end
+    Handle frames[256];
+    int frameN = 0;
+    float aspect[6];
+    SkinPack info;          // values only
+    bool sounds = false;
+} PV;
+
+static void pvDrop(bool defer = false, int scene = -1) {
+    for (Handle& h : PV.spr) retireOrDestroyHandle(h, defer, scene);
+    for (int i = 0; i < PV.frameN; i++) retireOrDestroyHandle(PV.frames[i], defer, scene);
+    PV.frameN = 0;
+    for (Handle& h : PV.tex) retireOrDestroyHandle(h, defer, scene);
+    PV.id = PV.gen = -1;
+}
+static bool isSharedPreviewActive() { return PV.gen >= 0; }
+static void pvDropIfShared(bool defer, int scene) {
+    if (PV.gen >= 0) pvDrop(defer, scene);
+}
+
+static Obj* uiSprite(Obj* tex, Rect r) {  // part of a picture as a sprite, centre pivot
+    Obj* s = alive(tex) && r.w >= 1 && r.h >= 1 ? spriteSafe(tex, r, Vec2{0.5f, 0.5f}, 100.f) : nullptr;
+    return s ? keep(s) : nullptr;
+}
+// tap, drag, flick, then hold.png cut like Phira: head at the bottom, the whole middle as the body, tail on top
+static void pvSprites(Obj* const* tex, const SkinPack& p) {
+    const int ti[3] = {SK_CLICK, SK_DRAG, SK_FLICK};
+    for (int k = 0; k < 3; k++) {
+        float w = (float)p.files[ti[k]].w, h = (float)p.files[ti[k]].h;
+        PV.spr[k].set(uiSprite(tex[ti[k]], Rect{0, 0, w, h}));
+        PV.aspect[k] = w > 0 ? h / w : 0.1f;
+    }
+    float W = (float)p.files[SK_HOLD].w, H = (float)p.files[SK_HOLD].h, top = (float)p.holdTop, bot = (float)p.holdBottom;
+    Rect parts[3] = {{0, 0, W, bot}, {0, bot, W, H - top - bot}, {0, H - top, W, top}};
+    for (int k = 0; k < 3; k++) {
+        PV.spr[3 + k].set(uiSprite(tex[SK_HOLD], parts[k]));
+        PV.aspect[3 + k] = W > 0 ? parts[k].h / W : 0.1f;
+    }
+}
+
+static bool pvLoad(int id) {
+    char path[600];
+    libFile(id, path, sizeof path);
+    uint8_t* b;
+    uint32_t n;
+    if (!readAll(path, &b, &n)) {
+        LOG("skin: preview of pack %d: %s could not be read", id, path);
+        return false;
+    }
+    SkinPack p;
+    SkinResult res;
+    bool ok = skinPackLoad(b, n, &p, &res);
+    free(b);
+    if (!ok) {
+        LOG("skin: preview of pack %d: %s %s", id, skinErrorName(res.err), res.detail);
+        return false;
+    }
+    Obj* tex[SK_FILE_COUNT] = {};
+    const int need[] = {SK_CLICK, SK_DRAG, SK_FLICK, SK_HOLD, SK_HIT_FX};
+    for (int i : need) {
+        if (!p.files[i].data) continue;
+        float k;
+        tex[i] = makeTexture(p.files[i], &k, true);
+        if (k != 1 && i == SK_HOLD) {  // the atlas cuts are in the picture's pixels
+            p.holdTop = (int)(p.holdTop * k + 0.5f);
+            p.holdBottom = (int)(p.holdBottom * k + 0.5f);
+        }
+        PV.tex[i].set(tex[i]);
+    }
+    PV.sounds = p.files[SK_SND_CLICK].data || p.files[SK_SND_DRAG].data || p.files[SK_SND_FLICK].data;
+    const SkinBlob& fx = p.files[SK_HIT_FX];
+    PV.frameN = cutFrames(tex[SK_HIT_FX], fx.w, fx.h, p.hitFxCols, p.hitFxRows, PV.frames, 256);
+    pvSprites(tex, p);
+    PV.info = p;
+    for (SkinBlob& f : PV.info.files) f.data = nullptr;  // freed below
+    skinPackFree(&p);
+    PV.gen = -1;
+    LOG("skin: preview of pack %d ('%s'): %d effect frames, sounds %s", id, PV.info.name, PV.frameN,
+        PV.sounds ? "yes" : "no");
+    return true;
+}
+
+bool skinLookGet(int id, SkinLook* L) {
+    *L = SkinLook{};
+    if (!S.ok || id <= 0 || id == PV.failed) return false;
+    libRead();
+    if (id == skinCurrent()) ensureLoaded();  // the pack in use: loaded for the levels anyway
+    bool shared = g_loaded && g_loadedId == id;
+    bool fresh = PV.id == id && (shared ? PV.gen == g_loadGen : PV.gen < 0);
+    if (!fresh) {
+        pvDrop();
+        if (shared) {
+            Obj* tex[SK_FILE_COUNT] = {};
+            for (int i = 0; i < SK_SND_CLICK; i++) tex[i] = (Obj*)g_tex[i].get();
+            pvSprites(tex, g_info);
+            PV.info = g_info;
+            PV.sounds = g_infoSounds;
+            PV.gen = g_loadGen;
+            markPackUsed();
+        } else if (!pvLoad(id)) {
+            PV.failed = id;
+            pvDrop();
+            return false;
+        }
+        PV.id = id;
+    }
+    for (int k = 0; k < 6; k++) {
+        L->spr[k] = (Obj*)PV.spr[k].get();
+        L->aspect[k] = PV.aspect[k];
+    }
+    L->frameN = PV.gen >= 0 ? g_frameN : PV.frameN;
+    L->fxCols = PV.info.hitFxCols;
+    L->fxRows = PV.info.hitFxRows;
+    L->fxDuration = PV.info.hitFxDuration > 0 ? PV.info.hitFxDuration : 0.5f;
+    L->fxScale = PV.info.hitFxScale > 0 ? PV.info.hitFxScale : 1;
+    L->fxAspect = 1;
+    Obj* f0 = skinLookFrame(0);
+    if (f0) {
+        Rect r = callm<Rect>(S.spRect, f0);
+        if (r.w > 0) L->fxAspect = r.h / r.w;
+    }
+    L->fxTinted = PV.info.hitFxTinted;
+    L->keepHead = PV.info.holdKeepHead;
+    L->sounds = PV.sounds;
+    L->perfect = argb(PV.info.colorPerfect);
+    L->good = argb(PV.info.colorGood);
+    L->perfectHex = PV.info.colorPerfect & 0xFFFFFF;
+    L->goodHex = PV.info.colorGood & 0xFFFFFF;
+    L->name = PV.info.name;
+    L->author = PV.info.author;
+    L->desc = PV.info.description;
+    return true;
+}
+Obj* skinLookFrame(int i) {
+    bool shared = PV.gen >= 0;
+    int n = shared ? g_frameN : PV.frameN;
+    if (PV.id < 0 || i < 0 || i >= n) return nullptr;
+    return (Obj*)(shared ? g_frames : PV.frames)[i].get();
+}
+void skinLookFree() {
+    pvDrop();
+    PV.failed = 0;
+}
+
 void skinUse(int id) {
     if (id == 0) {
         g_cfg.skin = false;
+        if (g_loaded) {
+            releaseLoadedPack();
+            skinSoundsUnload();
+        }
     } else {
         g_cfg.skin = true;
         g_cfg.skinId = id;
@@ -1218,6 +2054,10 @@ void skinUse(int id) {
 
 static int g_pendingDelete = 0;
 static void doDelete() {
+    if (!libRead()) {
+        LOG("skin: delete aborted: skins/index.txt could not be read");
+        return;
+    }
     int id = g_pendingDelete;
     for (int i = 0; i < g_libN; i++)
         if (g_lib[i].id == id) {
@@ -1228,16 +2068,20 @@ static void doDelete() {
     char p[600];
     libFile(id, p, sizeof p);
     unlink(p);
-    libWrite();
+    if (!libWrite()) LOG("skin: warning: could not update index.txt after deleting pack %d", id);
+    g_legacyTried = false;
+    libMigrateLegacy();  // if legacy skin.zip was waiting for a free slot, retry now
     if (g_cfg.skinId == id) {
         g_cfg.skin = false;
         g_cfg.skinId = 0;
         configSave();
     }
     if (g_loadedId == id) {
-        g_loaded = false;
-        g_loadedId = 0;
+        releaseLoadedPack();
+        skinSoundsUnload();
     }
+    pvDrop();  // (a new import may get this id again)
+    PV.failed = 0;
     panelRefresh();
     LOG("skin: pack %d deleted", id);
 }
@@ -1356,6 +2200,10 @@ bool skinInstall() {
                           S.lossy};
     S.ok = true;
     for (const void* m : must) S.ok = S.ok && m;
+    if (S.srSetSprite && !orig_setSprite)
+        hookIcall(S.srSetSprite, "UnityEngine.SpriteRenderer::set_sprite(UnityEngine.Sprite)",
+                  (void*)hk_setSprite, &orig_setSprite);
+    LOG("skin: SpriteRenderer.sprite engine call %s", orig_setSprite ? "hooked (skin applied at the source)" : "NOT hooked");
     LOG("skin: %s; renderers tap %d drag %d flick %d hold %d/%d/%d, HL %d %d %d %d %d, effects %d %d",
         S.ok ? "ready" : "off (methods missing)", S.ccSR, S.dcSR, S.fcSR, S.hHead, S.hBody, S.hEnd, S.jlHL[0], S.jlHL[1],
         S.jlHL[2], S.jlHL[3], S.jlHL[4], S.scPerfect, S.scGood);

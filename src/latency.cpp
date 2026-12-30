@@ -345,6 +345,102 @@ static void onReset() {
     panelRefresh();
 }
 
+// ---- the histogram (the card and the panel row) ----
+// Every hit as n bars over -range..+range ms, early on the LEFT (as on the in-level timing bar: + = early -> x < 0).
+// The range follows the spread: twice the 10 / 90 % ends, in 20 ms steps, 40..160 ms.
+bool latencyHistogram(float* bars, int n, float* rangeMs, float* median) {
+    checkSetting();
+    Stats st;
+    if (n < 1 || !analyse(&st)) return false;  // (analyse leaves every hit in g_hist)
+    float far = st.p10 < 0 ? -st.p10 : st.p10, f2 = st.p90 < 0 ? -st.p90 : st.p90;
+    if (f2 > far) far = f2;
+    int range = ((int)(far * 2) / 20 + 1) * 20;
+    range = range < 40 ? 40 : range > 160 ? 160 : range;
+    for (int i = 0; i < n; i++) bars[i] = 0;
+    for (int i = 0; i <= 2 * kRange; i++) {
+        if (!g_hist[i]) continue;
+        float x = -(i - kRange) / 10.f;  // ms, + = late = right
+        if (x < -range || x > range) continue;
+        int b = (int)((x + range) / (2.f * range) * n);
+        bars[b < 0 ? 0 : b >= n ? n - 1 : b] += g_hist[i];
+    }
+    float top = 0;
+    for (int i = 0; i < n; i++) top = bars[i] > top ? bars[i] : top;
+    for (int i = 0; i < n; i++) bars[i] = top > 0 ? bars[i] / top : 0;
+    *rangeMs = (float)range;
+    *median = st.median;
+    return true;
+}
+
+static const int C_CLAY = 0xD97757, C_CLAY_DEEP = 0xB5523A, C_TEXT = 0x141413, C_MUTED = 0x87867F, C_LINE = 0xE8E6DC,
+                 C_CRIT = 0xF6EBCF, C_PERF = 0xEFEDE5;
+static const int kBars = 40;
+
+// The card's right column: the bars over the judgement windows (大 P +-40 ms, Perfect +-80 ms), a line at 0 and one at
+// the median, ms labels underneath. Card-local, centre origin.
+static void drawChart(Obj* card) {
+    float bars[kBars], range, med;
+    if (!latencyHistogram(bars, kBars, &range, &med)) return;
+    Rect cr{0, 0, 1120, 680};
+    rectOf(rt(card), &cr);
+    const float pad = 44, colL = pad + 470 + 40;  // the text column is 470 wide
+    float x0 = -cr.w / 2 + colL, x1 = cr.w / 2 - pad, w = x1 - x0;
+    float yTop = cr.h / 2 - 128, h = 270, yBot = yTop - h;
+    auto xs = [&](float ms) { return x0 + (ms + range) / (2 * range) * w; };
+    auto box = [&](int c, float alpha, float xa, float xb, float ya, float yb) {
+        image(card, "bar", SPR_SOLID, rgb(c, alpha), Vec2{0.5f, 0.5f}, Vec2{(xa + xb) / 2, (ya + yb) / 2},
+              Vec2{xb - xa, ya - yb});
+    };
+    // the windows behind
+    float p = range < 80 ? range : 80, c = range < 40 ? range : 40;
+    box(C_PERF, 1, xs(-p), xs(p), yTop, yBot);
+    box(C_CRIT, 1, xs(-c), xs(c), yTop, yBot);
+    box(C_LINE, 1, x0, x1, yBot + 1, yBot - 1);  // base line
+    float bw = w / kBars;
+    for (int i = 0; i < kBars; i++) {
+        if (bars[i] <= 0) continue;
+        float bh = bars[i] * (h - 26);
+        if (bh < 2) bh = 2;
+        float bx = x0 + bw * i;
+        image(card, "bar", SPR_ROUND, rgb(C_CLAY, 0.55f + 0.45f * bars[i]), Vec2{0.5f, 0.5f},
+              Vec2{bx + bw / 2, yBot + bh / 2}, Vec2{bw - 3 > 2 ? bw - 3 : 2, bh}, 3);
+    }
+    box(C_TEXT, 0.55f, xs(0) - 1, xs(0) + 1, yTop, yBot);  // 0 ms
+    float mx = xs(-med);                                    // the median (+ = early = left)
+    box(C_CLAY_DEEP, 1, mx - 1.5f, mx + 1.5f, yTop, yBot);
+    char b[64];
+    float a = med < 0 ? -med : med;
+    if (a < 0.05f) snprintf(b, sizeof b, "%s", T("中位 0.0 ms", "median 0.0 ms"));
+    else snprintf(b, sizeof b, med > 0 ? T("中位 偏早 %.1f", "median %.1f early") : T("中位 偏晚 %.1f", "median %.1f late"), a);
+    bool left = mx > x0 + w / 2;  // the label on the side with more room
+    text(card, b, 17, rgb(C_CLAY_DEEP), left ? MiddleRight : MiddleLeft, true, Vec2{0.5f, 0.5f},
+         Vec2{left ? 1.f : 0.f, 0.5f}, Vec2{left ? mx - 8 : mx + 8, yTop - 14}, Vec2{220, 26});
+    // ms under the axis: early on the left, late on the right
+    snprintf(b, sizeof b, T("偏早 %d ms", "%d ms early"), (int)range);
+    text(card, b, 16, rgb(C_MUTED), MiddleLeft, false, Vec2{0.5f, 0.5f}, Vec2{0, 0.5f}, Vec2{x0, yBot - 18},
+         Vec2{160, 24});
+    text(card, "0", 16, rgb(C_MUTED), MiddleCenter, false, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f}, Vec2{xs(0), yBot - 18},
+         Vec2{60, 24});
+    snprintf(b, sizeof b, T("偏晚 %d ms", "%d ms late"), (int)range);
+    text(card, b, 16, rgb(C_MUTED), MiddleRight, false, Vec2{0.5f, 0.5f}, Vec2{1, 0.5f}, Vec2{x1, yBot - 18},
+         Vec2{160, 24});
+    // legend + the fine print
+    float ly = yBot - 50;
+    image(card, "key", SPR_ROUND, rgb(C_CRIT), Vec2{0.5f, 0.5f}, Vec2{x0 + 9, ly}, Vec2{18, 18}, 4);
+    text(card, T("大 P ±40 ms", "Critical ±40 ms"), 16, rgb(C_MUTED), MiddleLeft, false, Vec2{0.5f, 0.5f},
+         Vec2{0, 0.5f}, Vec2{x0 + 26, ly}, Vec2{170, 24});
+    image(card, "key", SPR_ROUND, rgb(C_PERF), Vec2{0.5f, 0.5f}, Vec2{x0 + 209, ly}, Vec2{18, 18}, 4);
+    text(card, T("Perfect ±80 ms", "Perfect ±80 ms"), 16, rgb(C_MUTED), MiddleLeft, false, Vec2{0.5f, 0.5f},
+         Vec2{0, 0.5f}, Vec2{x0 + 226, ly}, Vec2{170, 24});
+    const char* fine = T("改了音频延迟后记录会清空重新统计。只算 Tap 和 Hold 头；自动游玩、练习不计。偏移里也包含你自己的打击习惯。",
+                         "Changing the audio latency starts this over. Taps and Hold heads only; autoplay and practice are not "
+                         "counted. Your own timing habits are part of the offsets.");
+    float fh = textHeight(fine, 16, false, w);
+    Obj* t = text(card, fine, 16, rgb(C_MUTED), UpperLeft, false, Vec2{0.5f, 0.5f}, Vec2{0, 1}, Vec2{x0, ly - 24},
+                  Vec2{w, fh + 6});
+    setTextWrap(t, true);
+}
+
 void latencyOpen() {
     static char b[1400];
     checkSetting();
@@ -354,9 +450,10 @@ void latencyOpen() {
     if (!analyse(&st)) {
         snprintf(b, sizeof b,
                  T("还没有记录。\n\n正常游玩时，PhiMe 会记下每个 Tap 和 Hold 头的打击偏移（精确到 0.1 ms），保留最近 20 局，"
-                   "打完几局后在这里给出音频延迟的建议。\n\n现在的音频延迟：%+d ms",
+                   "打完几局后在这里画出分布图，并给出音频延迟的建议。\n\n现在的音频延迟：%+d ms",
                    "Nothing recorded yet.\n\nWhile you play, PhiMe records the timing of every Tap and Hold head (to 0.1 ms) "
-                   "over your last 20 plays, and suggests an audio latency here after a few plays.\n\nAudio latency now: %+d ms"),
+                   "over your last 20 plays; after a few plays this shows how they spread and suggests an audio latency.\n\n"
+                   "Audio latency now: %+d ms"),
                  cur);
         saveMessage(T("延迟分析", "Latency check"), b);
         return;
@@ -366,43 +463,41 @@ void latencyOpen() {
     side(mean, sizeof mean, st.mean);
     side(lo, sizeof lo, st.p90);  // (+ = early: p90 is the earliest end)
     side(hi, sizeof hi, st.p10);
-    n += snprintf(b + n, sizeof b - n, T("最近 %d 局，共 %d 次击打；现在的音频延迟 %+d ms\n\n",
-                                         "Last %d play(s), %d hits; audio latency now %+d ms\n\n"),
+    n += snprintf(b + n, sizeof b - n, T("最近 %d 局 · %d 次击打\n现在的音频延迟 %+d ms\n\n",
+                                         "Last %d play(s) · %d hits\nAudio latency now %+d ms\n\n"),
                   st.plays, st.n, cur);
-    n += snprintf(b + n, sizeof b - n, T("中位偏移：%s\n平均（去掉两头各 10%%）：%s\n", "Median: %s\nMean (middle 80%%): %s\n"),
+    n += snprintf(b + n, sizeof b - n, T("中位偏移：%s\n平均偏移：%s（去掉两头各 10%%）\n", "Median: %s\nMean: %s (middle 80%%)\n"),
                   med, mean);
-    n += snprintf(b + n, sizeof b - n, T("离散 ±%.1f ms；80%% 的击打在 %s 到 %s 之间\n", "Spread ±%.1f ms; 80%% of hits between %s and %s\n"),
+    n += snprintf(b + n, sizeof b - n, T("离散：±%.1f ms\n80%% 的击打：%s ～ %s\n", "Spread: ±%.1f ms\n80%% of hits: %s to %s\n"),
                   st.sd, lo, hi);
-    n += snprintf(b + n, sizeof b - n, "%s", T("最近几局的中位（+ 为偏早）：", "Recent plays' medians (+ = early): "));
+    n += snprintf(b + n, sizeof b - n, "%s", T("最近几局的中位：", "Recent plays' medians: "));
     for (int i = 0; i < st.lastN; i++)
         n += snprintf(b + n, sizeof b - n, i ? " / %+.1f" : "%+.1f", st.last[i]);
-    n += snprintf(b + n, sizeof b - n, " ms\n\n");
+    n += snprintf(b + n, sizeof b - n, "%s", T(" ms（+ 为偏早）\n\n", " ms (+ = early)\n\n"));
     float a = st.median < 0 ? -st.median : st.median;
     int exact = roundi(cur - st.median), step = round5(cur - st.median);
     if (st.plays < kEnoughPlays || st.n < kEnoughHits)
         n += snprintf(b + n, sizeof b - n,
-                      T("数据还不够（至少 %d 局、%d 次击打）。目前看建议是 %+d ms，再玩几局会更可靠。\n",
-                        "Not enough yet (at least %d plays, %d hits). So far it points to %+d ms; a few more plays make it reliable.\n"),
+                      T("数据还不够（至少 %d 局、%d 次击打）。目前看建议是 %+d ms，再玩几局会更可靠。",
+                        "Not enough yet (at least %d plays, %d hits). So far it points to %+d ms; a few more plays make it reliable."),
                       kEnoughPlays, kEnoughHits, exact);
     else if (a < kOkMs)
-        n += snprintf(b + n, sizeof b - n, T("建议：不用改，现在的 %+d ms 已经很准。\n", "Suggestion: keep %+d ms, it is right on.\n"), cur);
+        n += snprintf(b + n, sizeof b - n, T("建议：不用改，现在的 %+d ms 已经很准。", "Suggestion: keep %+d ms, it is right on."), cur);
     else
         n += snprintf(b + n, sizeof b - n,
-                      T("建议：把音频延迟从 %+d ms 改为 %+d ms（设置里每格 5 ms，最接近的是 %+d ms）。\n",
-                        "Suggestion: change the audio latency from %+d ms to %+d ms (the setting moves in 5 ms steps: %+d ms).\n"),
+                      T("建议：把音频延迟从 %+d ms 改为 %+d ms（设置里每格 5 ms，最接近的是 %+d ms）。",
+                        "Suggestion: change the audio latency from %+d ms to %+d ms (the setting moves in 5 ms steps: %+d ms)."),
                       cur, exact, step);
-    snprintf(b + n, sizeof b - n, "%s",
-             T("\n改了音频延迟后，这里的记录会清空重新统计。只算 Tap 和 Hold 头；自动游玩、练习模式不计。"
-               "偏移里也包含你自己的打击习惯。",
-               "\nChanging the audio latency clears this and starts over. Taps and Hold heads only; autoplay and practice "
-               "are not counted. Your own timing habits are part of the offsets."));
     SaveDialog d = {};
     d.title = T("延迟分析", "Latency check");
     d.body = b;
+    d.bodyW = 470;
+    d.width = 1120;
+    d.height = 680;
+    d.decorate = drawChart;
     d.ok = T("好", "OK");
     d.extra = T("清空记录", "Clear");  // (left edge; not "cancel": tapping outside the card cancels)
     d.onExtra = onReset;
-    d.height = 560;
     saveDialog(d);
     LOG("latency: shown: %d plays, %d hits, median %+.1f ms, mean %+.1f, sd %.1f, setting %+d -> %+d ms", st.plays, st.n,
         st.median, st.mean, st.sd, cur, exact);

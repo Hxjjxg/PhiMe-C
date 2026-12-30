@@ -17,6 +17,7 @@
 // The song and level are taken from GameInformation at level start; the result screen's own copy only appears
 // once its Start coroutine runs, so the record is written a frame or two after LevelOverControl.Start.
 #include "mod.h"
+#include "record_logic.h"
 
 using namespace il2cpp;
 using namespace unity;
@@ -97,6 +98,7 @@ static Rec recLoad(const char* song, const char* level) {
         while (*p && *p != ' ') p++;
     }
     if (n < 2) return r;
+    if (s < 0 || s > pmdata::kMaxScore || a < 0 || a > 1000000) return r;
     r = Rec{s, a / 10000.f, c != 0, true};
     return r;
 }
@@ -118,8 +120,13 @@ bool courseRecGet(const char* id, const char* lv, int* s, float* a, bool* c) {
     *c = r.c;
     return true;
 }
-// keeps the better of what is there and what comes in; the caller calls prefSave() once at the end
-void courseRecMerge(const char* id, const char* lv, int s, float a, bool c) {
+// keeps the better of what is there and what comes in; the caller calls courseRecFlush() once at the end
+bool courseRecMerge(const char* id, const char* lv, int s, float a, bool c) {
+    if (!id || !id[0] || !lv || !lv[0] || !pmdata::validScoreAndAcc(s, (double)a)) {
+        PM_ONCE("course: rejected out-of-range course record during merge");
+        LOG("course: ignoring invalid merge record '%s' '%s' (score=%d acc=%.4f)", id ? id : "?", lv ? lv : "?", s, a);
+        return false;
+    }
     Rec r = recLoad(id, lv);
     if (!r.has || s > r.s) r.s = s;
     if (!r.has || a > r.a) r.a = a;
@@ -129,6 +136,11 @@ void courseRecMerge(const char* id, const char* lv, int s, float a, bool c) {
     snprintf(v, sizeof v, "%d %d %d", r.s, (int)(r.a * 10000 + 0.5f), r.c ? 1 : 0);
     prefSetStringRaw(k, v);
     rksCourseChanged();
+    return true;
+}
+bool courseRecFlush() {
+    prefSave();
+    return true;
 }
 
 // ---- level ----
@@ -147,7 +159,14 @@ void courseLevelStart(Obj* pc) {
     g_dtN = g_dtI = 0;
     bool gameChallenge = K.pcChallenge >= 0 && fld<bool>(pc, K.pcChallenge);
     g_gameChallenge = gameChallenge;
-    g_levelCourse = K.ok && g_cfg.course && !gameChallenge;
+    // a replay is judged the way its play was (1.6.5: course plays replayed with the normal windows = all Perfect)
+    bool want = replayLevelActive() ? replayPlayCourse() : g_cfg.course;
+    g_levelCourse = K.ok && sandboxReady() && want && !gameChallenge && !aprilfoolLevelActive();  // (愚人节曲包: own records)
+    if (replayLevelActive())
+        LOG("course: replay level, the play was %s: course judging %s", replayPlayCourse() ? "a course run" : "normal",
+            g_levelCourse ? "on" : "off");
+    if (K.ok && g_cfg.course && !sandboxReady() && !gameChallenge)
+        LOG("course: level start refused: save sandbox unavailable (%s)", sandboxMissingHooks());
     if (g_levelCourse) {
         sandboxBegin(true);  // nothing of a course run reaches the normal records or the cloud
         Obj* gi = gameInfo();
@@ -412,6 +431,9 @@ static Obj* textIn(Obj* o) {
 
 static bool g_recorded = false;
 static float g_resT0 = 0;
+// the result of a replay (taken at LevelOverControl.Start, before replay.cpp ends the replay state): never a record.
+// 1.6.4 and older wrote it, a few frames later, as a course record of its own
+static bool g_resReplay = false;
 
 // LevelOverControl.Start is a coroutine: _levelStartInfo / levelResultInfo are only set once it runs, so the
 // record is taken on a later frame (song from the result screen, else from GameInformation, else from the
@@ -439,7 +461,7 @@ static bool takeRecord(Obj* loc, bool lastTry) {
     float pct = K.lriPercent ? callm<float>(K.lriPercent, lri) : 0;
     bool fc = K.lriFC ? callm<bool>(K.lriFC, lri) : false;
     Rec old = recLoad(id, lv);
-    bool record = !autoplayLevelActive() && !g_cfg.practice;
+    bool record = !autoplayLevelActive() && !g_cfg.practice && !g_resReplay;
     bool newBest = record && score > old.s;
     if (record) {
         Rec nr = old;
@@ -455,7 +477,7 @@ static bool takeRecord(Obj* loc, bool lastTry) {
     g_bestStr.set(str(b));
     g_bestText.set(textIn(objField(K.LOC, loc, "best")));
     LOG("course: %s %s (from %s) -> %07d %.2f%% fc=%d (best was %07d)%s", id, lv, from, score, pct, fc, old.s,
-        record ? (newBest ? ", new best saved" : ", saved") : ", not saved (autoplay / practice)");
+        record ? (newBest ? ", new best saved" : ", saved") : ", not saved (autoplay / practice / replay)");
     return true;
 }
 
@@ -495,6 +517,7 @@ void courseResultStart(Obj* loc) {
     g_bestStr.clear();
     g_resultBuilt = false;
     g_recorded = false;
+    g_resReplay = replayLevelActive();  // (result.cpp: before replayResultStart)
     if (!g_levelCourse || !K.ok) return;
     g_resT0 = timeSinceLevelLoad();
     g_loc.set(loc);
@@ -562,7 +585,7 @@ bool courseInstall() {
     MW.srcClip = ASrc ? findMethod(ASrc, "get_clip", 0) : nullptr;
     LOG("level: music start watch %s", MW.prepared >= 0 && MW.aasPlayFlag >= 0 && MW.aasSrc >= 0 ? "on" : "OFF");
 
-    orig_PC_Update = (VoidFn)hookMethod(findMethod(PC, "Update", 0), (void*)hk_PC_Update);
+    hookMethod(findMethod(PC, "Update", 0), (void*)hk_PC_Update, &orig_PC_Update);
     K.ok = orig_PC_Update != nullptr;
     return K.ok;
 }

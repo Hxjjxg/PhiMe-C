@@ -97,6 +97,6 @@ bool titleInstall() {
         LOG("title: SplashScene.gameRuntimeInfo not found, no version on the title screen");
         return false;
     }
-    orig_Splash_Start = (VoidFn)hookMethod(start, (void*)hk_Splash_Start);
+    hookMethod(start, (void*)hk_Splash_Start, &orig_Splash_Start);
     return orig_Splash_Start != nullptr;
 }

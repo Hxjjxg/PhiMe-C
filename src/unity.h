@@ -30,6 +30,8 @@ enum SpriteKind { SPR_ROUND, SPR_CIRCLE, SPR_CLAWD, SPR_COUNT, SPR_SOLID = SPR_C
 Obj* image(Obj* parentRT, const char* name, SpriteKind kind, Color c, Vec2 anchor, Vec2 pos, Vec2 size,
            float radius = 0, bool raycast = false);
 void setRadius(Obj* roundImage, float radius);  // corner radius of an SPR_ROUND image (keep it <= half its height)
+void setSprite(Obj* image, Obj* sprite);        // an Image showing a sprite of our own (stretched over its rect)
+Obj* clipChildren(Obj* rt);                     // RectMask2D: children drawn only inside rt (returns the mask)
 void setColor(Obj* graphic, Color c);
 Color getColor(Obj* graphic);
 void setRaycast(Obj* graphic, bool on);
@@ -78,13 +80,19 @@ Obj* overlayCanvas(const char* name, int sortingOrder, float needH = 0);  // ret
 bool isPhone();       // a phone-sized screen (the dpi, else the aspect ratio)
 float uiScale();      // 1 on tablets, bigger on phones
 float canvasH();      // height of a default overlay canvas in its own units (1080 / uiScale())
+float canvasW();      // its width (canvasH() x the screen's aspect ratio)
 // Our overlay canvases fade in when made. Closing one: uiFadeAway (fades out, then destroys it).
 void uiFadeAway(Obj* overlayRoot, Obj* zoom = nullptr);  // zoom: a card / sheet that shrinks a little as it goes
+void uiShowNow(Obj* overlayRoot);  // no fade-in: fully shown in the frame it was made
 // Glides (a damped spring: quick, a soft curve, no jump). The first call for a transform puts it there at once;
 // later calls move it there smoothly. uiGlide: its anchored position. uiGlideBar: a fill growing from x = 0 (its
 // position is half its width), width w, height h.
 void uiGlide(Obj* rt, Vec2 pos);
 void uiGlideBar(Obj* rt, float w, float h);
+// A colour / a CanvasGroup's alpha that follows a state (a selected pill, a group dimmed with its option): 0.16 s,
+// eased, from what it shows now. snap = at once (the first paint).
+void uiTint(Obj* graphic, Color c, bool snap = false);
+void uiFadeGroup(Obj* canvasGroup, float alpha, bool snap = false);
 void uiFadeOnClone(Obj* src, Obj* clone);  // the Instantiate hook: puts the game's scene wipe above our canvases
 float uiAlphaOf(Obj* transform);           // how visible a piece of game UI is (0 when inactive)
 
@@ -110,12 +118,14 @@ Vec3 localPos(Obj* transform);
 void setLocalPos(Obj* transform, Vec3 p);
 Il2CppClass* animatorClass();
 int childCount(Obj* transform);
+void canvasForceUpdate();  // Canvas.ForceUpdateCanvases: layout + meshes rebuilt now (after resizing UI mid-frame)
 Obj* childAt(Obj* transform, int i);
 void setSize(Obj* rt, Vec2 size);
 // vertical scroll area at pos / size (centre-anchored in parentRT): returns its content, anchored to the top,
 // contentH tall (scrolls only when taller than size.y). The viewport is the content's parent.
 Obj* scrollArea(Obj* parentRT, const char* name, Vec2 pos, Vec2 size, float contentH);
 void scrollAreaSetHeight(Obj* content, float contentH);  // after filling it: its real height
+void scrollAreaHold(Obj* content, bool hold);
 void setLayout(Obj* rt, Vec2 anchorMin, Vec2 anchorMax, Vec2 pivot);
 void setEnabled(Obj* behaviour, bool on);
 
@@ -148,10 +158,13 @@ void ensureEventSystem();
 
 // global per-frame callback (Canvas.willRenderCanvases: after animation, before rendering)
 void onEveryFrame(il2cpp::NativeCallback cb);
+void onEveryFrameNamed(il2cpp::NativeCallback cb, const char* file, const char* expr);
 // like onEveryFrame, and the one callback that still runs while cleanCheck() says the game's course mode is on
 void onEveryFrameAlways(il2cpp::NativeCallback cb, bool (*cleanCheck)());
+void onEveryFrameAlwaysNamed(il2cpp::NativeCallback cb, bool (*cleanCheck)(), const char* file, const char* expr);
 // Runs last, including course mode, through the same once-per-frame dispatcher.
 void onEveryFrameCleanup(il2cpp::NativeCallback cb);
+void onEveryFrameCleanupNamed(il2cpp::NativeCallback cb, const char* file, const char* expr);
 
 // misc
 Obj* findFont();
@@ -171,6 +184,7 @@ float unscaledDt();
 int frameCount();
 float timeSinceLevelLoad();
 int prefGetInt(const char* key, int def);
+bool prefTryGetInt(const char* key, int* out);  // false when the key does not exist
 void prefSetInt(const char* key, int v);
 void prefSave();
 int prefGetString(const char* key, char* out, int cap);  // "" when missing
@@ -184,3 +198,7 @@ inline Color rgb(int hex, float a = 1.f) {
 }
 
 }  // namespace unity
+
+#define onEveryFrame(cb) onEveryFrameNamed((cb), __FILE__, #cb)
+#define onEveryFrameAlways(cb, cleanCheck) onEveryFrameAlwaysNamed((cb), (cleanCheck), __FILE__, #cb)
+#define onEveryFrameCleanup(cb) onEveryFrameCleanupNamed((cb), __FILE__, #cb)

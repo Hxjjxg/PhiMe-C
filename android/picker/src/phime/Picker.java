@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -27,8 +28,9 @@ public final class Picker extends Fragment {
     static native void result(int id, int status, String path, String name);
 
     static final int REQ = 0x5A1;
-    static final long MAX_BYTES = 64L << 20;
+    static final long MAX_BYTES = 512L << 20;  // (a PhiMe .so with the embedded packs is ~125 MB)
     static volatile Picker pending;
+    static volatile int activeId;
     static boolean guarded;
 
     Activity host;
@@ -38,6 +40,7 @@ public final class Picker extends Fragment {
     boolean launched, reported;
 
     public static void start(Activity a, int id, int mode, String[] mimes, String name, String path) {
+        activeId = id;
         a.runOnUiThread(new Starter(a, id, mode, mimes, name, path));
     }
 
@@ -146,12 +149,16 @@ public final class Picker extends Fragment {
         public void run() {
             InputStream in = null;
             OutputStream out = null;
+            File dst = p.mode == 0 ? new File(p.path + "." + p.id) : null;
+            int status = -1;
+            String outPath = null;
+            String outName = null;
             try {
                 ContentResolver cr = p.host.getContentResolver();
                 String shown = displayName(cr, u);
                 if (p.mode == 0) {
                     in = cr.openInputStream(u);
-                    out = new FileOutputStream(p.path);
+                    out = new FileOutputStream(dst);
                 } else {
                     in = new FileInputStream(p.path);
                     out = cr.openOutputStream(u, "w");
@@ -161,15 +168,29 @@ public final class Picker extends Fragment {
                 long total = 0;
                 int n;
                 while ((n = in.read(buf)) > 0) {
+                    if (p.mode == 0 && p.id != activeId) {
+                        status = 0;
+                        break;
+                    }
                     total += n;
                     if (total > MAX_BYTES) throw new java.io.IOException("文件太大了");
                     out.write(buf, 0, n);
                 }
                 out.close();
                 out = null;
-                p.finish(1, p.mode == 0 ? p.path : null, shown != null ? shown : p.name);
+                if (status != 0) {
+                    if (p.mode == 0 && p.id != activeId) {
+                        status = 0;
+                    } else {
+                        status = 1;
+                        outPath = p.mode == 0 ? dst.getPath() : null;
+                        outName = shown != null ? shown : p.name;
+                    }
+                }
             } catch (Throwable e) {
-                p.finish(-1, null, String.valueOf(e));
+                status = -1;
+                outPath = null;
+                outName = String.valueOf(e);
             } finally {
                 try {
                     if (in != null) in.close();
@@ -179,7 +200,14 @@ public final class Picker extends Fragment {
                     if (out != null) out.close();
                 } catch (Throwable ignored) {
                 }
+                if (status != 1 && dst != null) {
+                    try {
+                        dst.delete();
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
+            p.finish(status, outPath, outName);
         }
     }
 
