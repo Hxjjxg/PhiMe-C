@@ -1,11 +1,12 @@
 > [!NOTE]
-> **分支说明（ndroid-injection — Android 动态注入兼容分支）**
+> **分支说明（`android-injection` — Android 动态注入兼容分支）**
 >
-> - 本分支基于上游原版归档分支 [main](../../tree/main)（1.6.5），仅包含 **Android 动态注入（ZygiskFrida / Frida）兼容修复** 与编译脚本增强（自动查找 LLVM、dl_iterate_phdr stub），详见 [ANDROID_INJECTION.md](./ANDROID_INJECTION.md)。
-> - 作者原版源码归档请见 [main](../../tree/main) 分支，原版 README 已备份为 [README.md.bak](./README.md.bak)。
-> - 如需额外包含云存档跨版本覆盖与自定义上传版本号功能，请切换至 [cloud-sync](../../tree/cloud-sync) 分支。
+> - 本分支基于上游原版归档分支 [`main`](../../tree/main)（`v1.6.5`），仅包含 **Android 动态注入（ZygiskFrida / Frida）兼容修复** 与编译脚本增强（自动查找 LLVM、`dl_iterate_phdr` stub），详见 [`ANDROID_INJECTION.md`](./ANDROID_INJECTION.md)。
+> - 作者原版源码归档请见 [`main`](../../tree/main) 分支，原版 README 已备份为 [`README.md.bak`](./README.md.bak)。
+> - 如需额外包含云存档跨版本覆盖与自定义上传版本号功能，请切换至 [`cloud-sync`](../../tree/cloud-sync) 分支。
 
 ---
+
 # PhiMe Mod（Phigros 4.0.1.2）
 
 一个注入式 mod。目前有：
