@@ -1,14 +1,15 @@
 > [!IMPORTANT]
-> **归档说明（本分支 main 为上游原版源码归档）**
+> **归档说明（本分支 `main` 为上游原版源码归档）**
 >
-> - 本仓库 main 分支完整保留原作者 melodycheese 发布的 **未修改原版开源源码**（1.0.0 ~ 1.6.5）。
-> - 由于上游 GitHub 仓库已不可用，1.5.2 / 1.5.37 / 1.5.49 / 1.6.5 均取自作者在 QQ 群发布的开源源码压缩包。
-> - 作者原版 README 已完整备份为 [README.md.bak](./README.md.bak)。
+> - 本仓库 `main` 分支完整保留原作者 `melodycheese` 发布的 **未修改原版开源源码**（`v1.0.0` ~ `v1.6.5`）。
+> - 由于上游 GitHub 仓库已不可用，`v1.5.2` / `v1.5.37` / `v1.5.49` / `v1.6.5` 均取自作者在 QQ 群发布的开源源码压缩包。
+> - 作者原版 README 已完整备份为 [`README.md.bak`](./README.md.bak)。
 > - **本仓库的二次修改与扩展功能位于其他分支**：
->   - [ndroid-injection](../../tree/android-injection)：Android 动态注入（ZygiskFrida / Frida）ELF 导出表回退兼容与编译脚本改进
->   - [cloud-sync](../../tree/cloud-sync)：基于 ndroid-injection，新增纯 IL2CPP 云存档版本对比弹窗、跨版本覆盖与自定义上传版本号（GameVersion / SaveVersion）
+>   - [`android-injection`](../../tree/android-injection)：Android 动态注入（ZygiskFrida / Frida）ELF 导出表回退兼容与编译脚本改进
+>   - [`cloud-sync`](../../tree/cloud-sync)：基于 `android-injection`，新增纯 IL2CPP 云存档版本对比弹窗、跨版本覆盖与自定义上传版本号（`GameVersion` / `SaveVersion`）
 
 ---
+
 # PhiMe Mod（Phigros 4.0.1.2）
 
 一个注入式 mod。目前有：
