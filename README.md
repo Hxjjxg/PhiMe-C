@@ -1,13 +1,14 @@
 > [!NOTE]
-> **分支说明（cloud-sync — Android 动态注入 + 云存档版本管理分支）**
+> **分支说明（`cloud-sync` — Android 动态注入 + 云存档版本管理分支）**
 >
-> - 本分支基于 [ndroid-injection](../../tree/android-injection)（上游基线 1.6.5），在保留 Android 动态注入兼容修复的同时，新增纯数据层 IL2CPP 模块 [src/cloudsync.cpp](./src/cloudsync.cpp)（不改代码段，iOS 免越狱 / 越狱与 Android 通用）：
->   - **存档选择弹窗版本显示**：在 SelectSavePopup 显示本地与云端的 GameVersion (gv) 和 SaveVersion (sv)
->   - **跨版本云存档覆盖**：绕过云端版本高于本地的同步拦截，并在弹窗后还原真实 cloudSummary
->   - **自定义上传版本号**：在「PhiMe 小助手 → 通用 → 云存档版本」中可自定义上传摘要里的 GameVersion (1–999999) 与 SaveVersion (0=原值 / 1–255)，支持手动同步与自动同步
-> - 作者未修改原版源码归档请见 [main](../../tree/main) 分支，原版 README 已备份为 [README.md.bak](./README.md.bak)。
+> - 本分支基于 [`android-injection`](../../tree/android-injection)（上游基线 `v1.6.5`），在保留 Android 动态注入兼容修复的同时，新增纯数据层 IL2CPP 模块 [`src/cloudsync.cpp`](./src/cloudsync.cpp)（不改代码段，iOS 免越狱 / 越狱与 Android 通用）：
+>   - **存档选择弹窗版本显示**：在 `SelectSavePopup` 显示本地与云端的 `GameVersion (gv)` 和 `SaveVersion (sv)`
+>   - **跨版本云存档覆盖**：绕过云端版本高于本地的同步拦截，并在弹窗后还原真实 `cloudSummary`
+>   - **自定义上传版本号**：在「PhiMe 小助手 → 通用 → 云存档版本」中可自定义上传摘要里的 `GameVersion (1–999999)` 与 `SaveVersion (0=原值 / 1–255)`，支持手动同步与自动同步
+> - 作者未修改原版源码归档请见 [`main`](../../tree/main) 分支，原版 README 已备份为 [`README.md.bak`](./README.md.bak)。
 
 ---
+
 # PhiMe Mod（Phigros 4.0.1.2）
 
 一个注入式 mod。目前有：
