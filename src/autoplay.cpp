@@ -89,6 +89,14 @@ void configLoad() {
         int s = prefGetInt("PhiMeMod.devStutterMs", 0);
         g_cfg.devStutterMs = (s == 0 || s == 20 || s == 33 || s == 50 || s == 100) ? s : 0;
     }
+    g_cfg.cloudVersionBypass = prefGetInt("PhiMeMod.cloudVersionBypass", 0) != 0;
+    g_cfg.cloudCustomVer = prefGetInt("PhiMeMod.cloudCustomVer", 0) != 0;
+    {
+        int gv = prefGetInt("PhiMeMod.cloudUploadGv", 4010);
+        g_cfg.cloudUploadGv = gv < 1 ? 1 : gv > 999999 ? 999999 : gv;
+        int sv = prefGetInt("PhiMeMod.cloudUploadSv", 0);
+        g_cfg.cloudUploadSv = sv < 0 ? 0 : sv > 255 ? 255 : sv;
+    }
     if (g_cfg.skin) g_cfg.critical = false;  // skins have no Critical Perfect
     if (!sandboxReady() && (g_cfg.autoplay || g_cfg.practice || g_cfg.course)) {
         LOG("sandbox: disabled saved isolated mode(s) (autoplay=%d practice=%d course=%d): save protection unavailable (%s)",
@@ -152,6 +160,10 @@ void configSave() {
     prefSetIntRaw("PhiMeMod.devBgAlpha", g_cfg.devBgAlpha);
     prefSetIntRaw("PhiMeMod.devStutter", g_cfg.devStutter ? 1 : 0);
     prefSetIntRaw("PhiMeMod.devStutterMs", g_cfg.devStutterMs);
+    prefSetIntRaw("PhiMeMod.cloudVersionBypass", g_cfg.cloudVersionBypass ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.cloudCustomVer", g_cfg.cloudCustomVer ? 1 : 0);
+    prefSetIntRaw("PhiMeMod.cloudUploadGv", g_cfg.cloudUploadGv);
+    prefSetIntRaw("PhiMeMod.cloudUploadSv", g_cfg.cloudUploadSv);
     setFontLanguage(g_cfg.lang == 1);
     prefSave();
 }

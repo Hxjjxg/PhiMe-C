@@ -54,6 +54,11 @@ struct ModConfig {
     int devBgAlpha = 55;        // background FPS opacity percent: 30 / 55 / 80
     bool devStutter = true;     // full-screen red flash on frame stutter during play
     int devStutterMs = 0;       // stutter threshold in ms: 0 = auto (max(25, 2*median60)), else 20/33/50/100
+    // cloud save version tools (cloudsync.cpp)
+    bool cloudVersionBypass = false;  // bypass cloud > local version block + show gv/sv on SelectSavePopup
+    bool cloudCustomVer = false;      // override uploaded CloudSaveSummary GameVersion / SaveVersion
+    int cloudUploadGv = 4010;         // custom upload GameVersion (1..999999)
+    int cloudUploadSv = 0;            // custom upload SaveVersion (0 = keep original, 1..255 = override)
 };
 enum { RETRY_OFF, RETRY_FC, RETRY_AP, RETRY_ACC, RETRY_PUSH, RETRY_HP };
 // 血量模式 rules: 完美 (Critical 0, small P -1, Good -5, Bad / Miss -10), 一般 (Perfect 0, Good -3, Bad / Miss -5),
@@ -377,6 +382,7 @@ bool cloudLogin(void (*onToken)(const char* token, const char* nick));
 void cloudForget();                  // delete the saved token
 // the game's own account login where its TapTap login is refused (account.cpp): its sync / auto sync then work
 bool accountInstall();
+bool cloudsyncInstall();  // cloudsync.cpp: cloud save version overlay, cross-version bypass, custom upload version
 bool accountLoggedIn();  // TapSDKWrapper.LoggedIn
 bool accountLoginNow();  // start the login from anywhere (the first-run guide); false = could not start
 bool accountModLogin();  // 登录 runs PhiMe's QR login: Android always, iOS when the bundle ID is not the official one

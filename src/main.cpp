@@ -188,6 +188,7 @@ static void* initThread(void*) {
     if (u) guidedInstall();
     if (u) pausetoolsInstall();
     if (u) devmodeInstall();
+    if (u) cloudsyncInstall();
     if (u) unityLogInstall();
     pm_log("init: unity=%d autoplay=%d panel=%d result=%d practice=%d resume=%d hud=%d loading=%d "
            "critical=%d course=%d details=%d savedata=%d title=%d account=%d rks=%d resacc=%d hitsound=%d skip=%d "

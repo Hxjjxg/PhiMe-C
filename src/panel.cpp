@@ -93,7 +93,7 @@ static const char* catDesc(int c) {
 enum {
     SEC_MODES, SEC_RECORDS, SEC_RESUME, SEC_TIPS, SEC_ACC, SEC_JUDGE, SEC_COVER, SEC_PREVIEW, SEC_LIBRARY, SEC_SOUND,
     SEC_EXPERIMENT, SEC_GENERAL, SEC_ACCOUNT, SEC_LOGIN_HELP, SEC_HELP, SEC_LICENSE, SEC_COPYRIGHT, SEC_FAIR, SEC_THANKS,
-    SEC_LANG, SEC_EGG, SEC_DEV_FPS, SEC_DEV_PHIOPT, SEC_DEV_REC  // (new sections go last: the fold bits of the old ones stay)
+    SEC_LANG, SEC_EGG, SEC_DEV_FPS, SEC_DEV_PHIOPT, SEC_DEV_REC, SEC_CLOUDVER  // (new sections go last: the fold bits of the old ones stay)
 };
 static const int kFoldDefault = 1 << SEC_TIPS | 1 << SEC_LOGIN_HELP | 1 << SEC_THANKS;  // folded at first
 static int g_fold = -1;
@@ -554,6 +554,33 @@ static const float kStepperW = 56 + 96 + 56;
 
 static void fmtTenths(char* b, int cap, int v) { snprintf(b, cap, T("%d.%d 秒", "%d.%d s"), v / 10, v % 10); }
 static void fmtPct(char* b, int cap, int v) { snprintf(b, cap, "%d%%", v); }
+static void fmtCloudSv(char* b, int cap, int v) {
+    if (v <= 0) snprintf(b, cap, "%s", T("原值", "Orig"));
+    else snprintf(b, cap, "%d", v);
+}
+
+static Handle g_gvValText;
+static void paintGvVal() {
+    Obj* t = (Obj*)g_gvValText.get();
+    if (!alive(t)) return;
+    char b[24];
+    snprintf(b, sizeof b, "%d", g_cfg.cloudUploadGv);
+    setText(t, b);
+}
+static void onGvDelta(void* user) {
+    int delta = (int)(intptr_t)user;
+    int v = g_cfg.cloudUploadGv + delta;
+    g_cfg.cloudUploadGv = v < 1 ? 1 : v > 999999 ? 999999 : v;
+    configSave();
+    paintGvVal();
+    LOG("config: cloudUploadGv %d", g_cfg.cloudUploadGv);
+}
+static void gvBtn(Obj* parent, float right, float w, const char* lbl, int delta) {
+    Obj* b = image(parent, "gv", SPR_ROUND, rgb(C_LINE), Vec2{1, 0.5f}, Vec2{-right - w / 2, 0}, Vec2{w, 44}, 12, true);
+    Obj* f = image(rt(b), "fill", SPR_ROUND, rgb(0xFFFFFF), Vec2{0.5f, 0.5f}, Vec2{0, 0}, Vec2{w - 4, 40}, 10);
+    text(rt(f), lbl, 19, rgb(C_TEXT), MiddleCenter, false, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f}, Vec2{0, 1}, Vec2{w - 4, 40});
+    onClick(gameObject(b), b, onGvDelta, (void*)(intptr_t)delta);
+}
 
 static void paintStep(Stepper& s) {
     Obj* t = (Obj*)s.text.get();
@@ -1477,6 +1504,41 @@ static void pageGeneral() {
         if (mod)
             actionRow(T("保存的登录", "Saved login"), T("清除后下次登录要重新扫码，换账号时用", "Clear it to scan again, e.g. for another account"),
                       T("清除", "Clear"), SAVE_FORGET_LOGIN, false);
+    }
+    secEnd();
+    if (secBegin(SEC_CLOUDVER, H_TEAL, T("云存档版本", "Cloud save version"),
+                 g_cfg.cloudVersionBypass || g_cfg.cloudCustomVer ? T("已开启", "on") : nullptr)) {
+        toggleRow(T("跨版本覆盖与版本显示", "Cross-version overwrite & display"),
+                  T("绕过云端版本高于本地的拦截，并在存档选择弹窗显示本地与云端的 gv / sv",
+                    "Bypass cloud > local version blocks and display local / cloud gv & sv on the save popup"),
+                  &g_cfg.cloudVersionBypass);
+        toggleRow(T("自定义上传版本号", "Custom upload version"),
+                  T("上传云存档时改写摘要里的 GameVersion / SaveVersion（同步或自动同步时生效）",
+                    "Override GameVersion / SaveVersion in the uploaded cloud save summary"),
+                  &g_cfg.cloudCustomVer, true);
+        if (g_cfg.cloudCustomVer) {
+            // [ -100 ] [ -10 ] [ -1 ]  4010  [ +1 ] [ +10 ] [ +100 ]
+            const float bw1 = 62, bw2 = 54, bw3 = 46, vw = 90, gap = 4;
+            const float totalW = (bw1 + bw2 + bw3) * 2 + vw + gap * 6;
+            Obj* r = row(T("上传 GameVersion (gv)", "Upload GameVersion (gv)"),
+                         T("调整上传云存档时写入的整数版本号（1–999999）", "Integer game version written to uploaded summary (1–999999)"),
+                         totalW, true);
+            float x = 0;
+            gvBtn(r, x, bw1, "+100", 100); x += bw1 + gap;
+            gvBtn(r, x, bw2, "+10", 10);   x += bw2 + gap;
+            gvBtn(r, x, bw3, "+1", 1);     x += bw3 + gap;
+            g_gvValText.set(text(r, "", 22, rgb(C_CLAY), MiddleCenter, true, Vec2{1, 0.5f}, Vec2{0.5f, 0.5f},
+                                 Vec2{-x - vw / 2, 0}, Vec2{vw, 40}));
+            paintGvVal();
+            x += vw + gap;
+            gvBtn(r, x, bw3, "-1", -1);     x += bw3 + gap;
+            gvBtn(r, x, bw2, "-10", -10);   x += bw2 + gap;
+            gvBtn(r, x, bw1, "-100", -100);
+            stepRow(T("上传 SaveVersion (sv)", "Upload SaveVersion (sv)"),
+                    T("0 = 保持游戏原值；1–255 = 强制写入指定存档格式版本号",
+                      "0 = keep game's value; 1–255 = force a specific save format version"),
+                    &g_cfg.cloudUploadSv, 0, 255, 1, fmtCloudSv, "cloudUploadSv", true);
+        }
     }
     secEnd();
     if (secBegin(SEC_LOGIN_HELP, H_TEAL, T("为什么是这种登录", "Why this login"))) paraRow(loginHelpText(), 19, C_BODY, false, 18);
