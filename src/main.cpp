@@ -157,11 +157,15 @@ static void* initThread(void*) {
     bool ch = u && challengeInstall();
     bool mk = u && maskInstall();
     bool b3 = u && b30Install();
+    bool rt = u && retryInstall();
+    bool sh = u && sketchInstall();
+    bool rp = u && replayInstall();
+    bool fk = u && fakeInstall();
     if (u) unityLogInstall();
     pm_log("init: unity=%d autoplay=%d panel=%d result=%d practice=%d resume=%d hud=%d loading=%d "
            "critical=%d course=%d details=%d savedata=%d title=%d account=%d rks=%d resacc=%d hitsound=%d skip=%d "
-           "skin=%d challenge=%d mask=%d b30=%d",
-           u, a, p, r, pr, rs, h, l, c, co, d, sv, ti, ac, rk, ra, hs, sk, sn, ch, mk, b3);
+           "skin=%d challenge=%d mask=%d b30=%d retry=%d sketch=%d replay=%d fake=%d",
+           u, a, p, r, pr, rs, h, l, c, co, d, sv, ti, ac, rk, ra, hs, sk, sn, ch, mk, b3, rt, sh, rp, fk);
     // this thread is about to exit: unregister it so the GC never tries to suspend a dead thread
     if (thread) il2cpp::il2cpp_thread_detach(thread);
     return nullptr;

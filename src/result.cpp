@@ -127,6 +127,10 @@ static void ascWaitTick(float dt) {
 }
 
 static void hk_ASC_Start(Obj* self, const MethodInfo* m) {
+    if (courseClean()) {  // the game's course mode: its own cloud sync, right away (our frame ticks are off there)
+        orig_ASC_Start(self, m);
+        return;
+    }
     if (!sandboxActive()) {
         g_ascWait.set(self);
         g_ascMi = m;
@@ -215,10 +219,12 @@ static void resultFrame(void*) {
 
 static Obj* hk_LOC_Start(Obj* self, const MethodInfo* m) {
     PM_ONCE("hook alive: LevelOverControl.Start");
+    if (courseClean()) return orig_LOC_Start(self, m);  // the game's course mode: its own result screen
     critResultStart(self);
     courseResultStart(self);
     detailsResultStart(self);
     resAccStart(self);
+    replayResultStart(self);
     if (autoplayLevelActive()) {
         sandboxAddScene();  // the result scene belongs to the sandbox too
         g_loc.set(self);

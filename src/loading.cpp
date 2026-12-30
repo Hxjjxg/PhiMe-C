@@ -30,8 +30,7 @@ static const float kPreLoadWait = 0.1f;  // was 0.9 - 1.5 s
 static void hk_Start(Obj* self, const MethodInfo* m) {
     orig_Start(self, m);
     configLoad();
-    challengeBeforeLevel("loading");  // the game's course mode: this song's mirror switch
-    if (!g_cfg.fastLoad) return;
+    if (!g_cfg.fastLoad || courseClean()) return;  // the game's course mode: its own loading
     // OnGUI only resets startTime when it is ~0, so this makes "time since loaded" >= 1 s right away
     fld<float>(self, L.startTime) = -10000.f;
     LOG("loading: fast (activate as soon as loaded)");
@@ -39,7 +38,7 @@ static void hk_Start(Obj* self, const MethodInfo* m) {
 
 static bool hk_LoadImage(Obj* self, const MethodInfo* m) {
     bool more = orig_LoadImage(self, m);
-    if (!more || !g_cfg.fastLoad) return more;
+    if (!more || !g_cfg.fastLoad || courseClean()) return more;
     Obj* cur = fld<Obj*>(self, L.liCurrent);
     if (cur && il2cpp_object_get_class(cur) == L.WaitForSeconds) {
         float& s = fld<float>(cur, L.wfsSeconds);

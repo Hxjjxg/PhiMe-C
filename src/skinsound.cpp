@@ -9,6 +9,7 @@
 #include "mod.h"
 #include "skinpack.h"
 #include "audiodec.h"
+#include "sketch_keys.inc"
 
 using namespace il2cpp;
 using namespace unity;
@@ -90,16 +91,28 @@ void skinSoundsLoad(const SkinPack& p) {
 
 // The clip for one slot from a source (1 = the skin's sound, 2 = the game's own clip) at a volume (1 = as it is),
 // and its NativeAudio pointer; made again only when the source or the volume changes
+static Handle g_keyClip[3], g_keyPtr[3];
+static float g_keyGain[3];
 static void build(int i, int src, float gain) {
-    if (g_builtSrc[i] == src && g_builtGain[i] == gain && g_ourClip[i].h) return;
-    g_ourClip[i].clear();
-    g_ourPtr[i].clear();
-    g_builtSrc[i] = 0;
+    Handle& sampleClip = src == 3 ? g_keyClip[i] : g_ourClip[i];
+    Handle& samplePtr = src == 3 ? g_keyPtr[i] : g_ourPtr[i];
+    float& builtGain = src == 3 ? g_keyGain[i] : g_builtGain[i];
+    if ((src == 3 || g_builtSrc[i] == src) && builtGain == gain && alive((Obj*)sampleClip.get())) return;
+    sampleClip.clear();
+    samplePtr.clear();
+    if (src != 3) g_builtSrc[i] = 0;
     static const char* const names[3] = {"PhiMeTap", "PhiMeDrag", "PhiMeFlick"};
     int frames = 0, ch = 0, rate = 0;
     Il2CppArray* f = nullptr;
     bool ok;
-    if (src == 1) {
+    if (src == 3) {
+        frames = sizeof(sketchKeyPCM[i])/sizeof(short);
+        ch = 1; rate = 48000;
+        f = newArray(A.Single, frames);
+        if (!f) return;
+        float* samples = (float*)arrayData(f);
+        for (int k = 0; k < frames; ++k) samples[k] = sketchKeyPCM[i][k]/32768.f;
+    } else if (src == 1) {
         PcmAudio& a = g_pcm[i];
         if (!a.samples) return;
         frames = (int)a.frames, ch = a.channels, rate = a.rate;
@@ -134,24 +147,25 @@ static void build(int i, int src, float gain) {
     }
     int offset = 0;
     void* sargs[] = {f, &offset};
-    invokeObj(A.setData, clip, sargs, &ok);
-    if (!ok) {
+    Obj* written = invokeObj(A.setData, clip, sargs, &ok);
+    if (!ok || !written || !*(bool*)il2cpp_object_unbox(written)) {
+        destroy(clip);
         LOG("skinsound: SetData failed for %s", names[i]);
         return;
     }
     if (A.hide) callm<void>(A.hide, clip, 32);  // DontUnloadUnusedAsset
-    g_ourClip[i].set(clip);
+    sampleClip.set(clip);
     if (A.naLoad) {
         Obj* ptr = nullptr;
         void* la1[] = {clip};
         void* la2[] = {clip, nullptr};
         ptr = invokeObj(A.naLoad, nullptr, A.naLoadArgs == 1 ? la1 : la2, &ok);
-        if (ok && ptr) g_ourPtr[i].set(ptr);
+        if (ok && ptr) samplePtr.set(ptr);
         else LOG("skinsound: NativeAudio.Load failed for %s (the Unity clip is still used)", names[i]);
     }
-    g_builtSrc[i] = src;
-    g_builtGain[i] = gain;
-    LOG("skinsound: %s from the %s, volume %d%%", names[i], src == 1 ? "skin" : "game", (int)(gain * 100 + 0.5f));
+    if (src != 3) g_builtSrc[i] = src;
+    builtGain = gain;
+    LOG("skinsound: %s from the %s, volume %d%%", names[i], src == 3 ? "PhiSketch" : src == 1 ? "skin" : "game", (int)(gain * 100 + 0.5f));
 }
 // the SEPlayer that owns instance fields: a static field of its own type (a singleton), else the scene's component
 static Obj* sePlayer() {
@@ -224,7 +238,7 @@ static int seBool(const char* name) {
 }
 
 // level start: the skin's sounds in (or the game's back)
-void skinSoundsApply(bool on) {
+void skinSoundsApply(bool on, bool sketch) {
     resolve();
     if (!A.ok) return;
     int nc = 0, nn = 0;
@@ -255,11 +269,13 @@ void skinSoundsApply(bool on) {
     const int vols[3] = {g_cfg.volTap, g_cfg.volDrag, g_cfg.volFlick};
     for (int i = 0; i < 3; i++) {
         float gain = vols[i] / 100.f;
-        int src = on && g_pcm[i].samples ? 1 : gain != 1.f ? 2 : 0;  // the skin's, the game's at another volume, as is
+        int src = sketch ? 3 : on && g_pcm[i].samples ? 1 : gain != 1.f ? 2 : 0;  // the skin's, the game's at another volume, as is
         if (src) build(i, src, gain);
-        bool mine = src && g_ourClip[i].h;
-        Obj* clip = mine ? (Obj*)g_ourClip[i].get() : (Obj*)g_gameClip[i].get();
-        Obj* ptr = mine && g_ourPtr[i].h ? (Obj*)g_ourPtr[i].get() : (Obj*)g_gamePtr[i].get();
+        Handle& sampleClip = sketch ? g_keyClip[i] : g_ourClip[i];
+        Handle& samplePtr = sketch ? g_keyPtr[i] : g_ourPtr[i];
+        bool mine = src && sampleClip.h;
+        Obj* clip = mine ? (Obj*)sampleClip.get() : (Obj*)g_gameClip[i].get();
+        Obj* ptr = mine && samplePtr.h ? (Obj*)samplePtr.get() : (Obj*)g_gamePtr[i].get();
         if (cs && kSlot[i] < nc && clip) cs[kSlot[i]] = clip;
         if (ns && kSlot[i] < nn && ptr) ns[kSlot[i]] = ptr;
         if (mine) used++;

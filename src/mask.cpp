@@ -524,7 +524,7 @@ void maskLevelStart(Obj* pc) {
 typedef void (*AppPauseFn)(Obj*, bool, const MethodInfo*);
 static AppPauseFn orig_appPause;
 static void hk_appPause(Obj* self, bool paused, const MethodInfo* m) {
-    if (maskPreviewActive()) {
+    if (maskPreviewActive() && !courseClean()) {
         LOG("mask: preview: app %s, no pause menu", paused ? "in the background" : "back");
         return;
     }

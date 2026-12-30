@@ -13,7 +13,10 @@ $src = Get-ChildItem (Join-Path $root "src") -Filter *.cpp | ForEach-Object { $_
 # fonts embedded with .incbin (src/assets.cpp) need the assets folder's absolute path
 $fontsDir = (Join-Path $root "assets\fonts").Replace('\', '/')
 . (Join-Path $root "serif_font.ps1")
-[IO.File]::WriteAllText((Join-Path $out "pm_assets.h"), (pmAssetsHeader $fontsDir $Serif))
+$sketchBundle = (Join-Path $root "assets\sketch\phisketch_ios.bundle").Replace('\', '/')
+if (-not (Test-Path -LiteralPath $sketchBundle)) { throw "sketch bundle missing: $sketchBundle" }
+$assetsHeader = (pmAssetsHeader $fontsDir $Serif) + "#define PM_SKETCH_BUNDLE `"$sketchBundle`"`n"
+[IO.File]::WriteAllText((Join-Path $out "pm_assets.h"), $assetsHeader)
 $dylib = Join-Path $out "PhiMeMod.dylib"
 
 $flags = @(

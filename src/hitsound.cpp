@@ -37,7 +37,7 @@ static int g_cursor = 0, g_played = 0;
 static float g_last = -1e9f;
 
 static void hk_fx(void* self, int index, const MethodInfo* m) {
-    if (g_inLevel && g_cfg.correctSound && !g_ours && index >= 7 && index <= 9) return;
+    if (g_inLevel && g_cfg.correctSound && !g_ours && index >= 7 && index <= 9 && !courseClean()) return;
     if (g_origFx) g_origFx(self, index, m);
 }
 
@@ -123,7 +123,7 @@ static void hsFrame(void*) {
     Obj* d = ensurePatched();
     Obj* jc = fld<Obj*>(pc, H.pcJc);
     Obj** notes = nullptr;
-    int n = jc ? listView(fld<Obj*>(jc, H.jcSorted), &notes) : 0;
+    int n = jc ? listView(fld<Obj*>(jc, H.jcSorted), &notes) - fakeNoteCount() : 0;  // (fakes: at the end)
     if (!d || n <= 0) return;
     float now = fld<float>(pc, H.pcNow) + userDelay();  // music time, in chart seconds
     // the practice section picker is open: dragging its timeline moves the chart preview, follow it silently

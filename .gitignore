@@ -18,3 +18,6 @@ tests/data/
 *.ipa
 *.zip
 assets/fonts/*.local.txt
+assets/sketch/*.bundle
+# 异象演出 preview music cut from the game (tools/show_bgm.py), never in git
+assets/show/

@@ -547,6 +547,10 @@ static void takeOver(Obj* pc) {
 }
 
 static void hk_PC_Update(Obj* self, const MethodInfo* m) {
+    if (courseClean()) {  // the game's course mode: its own 3 s countdown
+        orig_PC_Update(self, m);
+        return;
+    }
     float st = fld<float>(self, R.pcStart);
     if (!g_session && st < -0.5f && st > -1.5f && fld<bool>(self, R.pcPlaying) && !fld<bool>(self, R.pcFirst) &&
         !fld<bool>(self, R.pcFirstGuide)) {

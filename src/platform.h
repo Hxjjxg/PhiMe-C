@@ -38,6 +38,8 @@ long lseek(int fd, long offset, int whence);
 int mkdir(const char* path, unsigned int mode);
 int close(int fd);
 int rename(const char* from, const char* to);
+void _exit(int status) __attribute__((noreturn));
+int unlink(const char* path);
 long time(long* t);
 #if defined(__APPLE__)
 void syslog(int pri, const char* fmt, ...);

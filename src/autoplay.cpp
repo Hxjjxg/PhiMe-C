@@ -37,6 +37,7 @@ void configLoad() {
         int s = prefGetInt("PhiMeMod.offsetSize", 100);
         g_cfg.offsetSize = s < 50 ? 50 : s > 200 ? 200 : s;
     }
+    g_cfg.offsetTrail = prefGetInt("PhiMeMod.offsetTrail", 1) != 0;
     g_cfg.earlyLate = prefGetInt("PhiMeMod.earlyLate", 0) != 0;
     g_cfg.earlyLatePerfect = prefGetInt("PhiMeMod.earlyLatePerfect", 0) != 0;
     {
@@ -52,9 +53,20 @@ void configLoad() {
     g_cfg.skin = prefGetInt("PhiMeMod.skin", 0) != 0;
     g_cfg.skinId = prefGetInt("PhiMeMod.skinId", 0);
     g_cfg.maskOn = prefGetInt("PhiMeMod.maskOn", 0) != 0;
+    g_cfg.sketchNoise = prefGetInt("PhiMeMod.sketchNoise", 0) != 0;
     {
         int m = prefGetInt("PhiMeMod.maskPct", 25);
         g_cfg.maskPct = m < 0 ? 0 : m > 50 ? 50 : m;
+    }
+    {
+        int r = prefGetInt("PhiMeMod.retryMode", 0);
+        g_cfg.retryMode = r < RETRY_OFF || r > RETRY_HP ? RETRY_OFF : r;
+        int a = prefGetInt("PhiMeMod.retryAcc", 9900);
+        g_cfg.retryAcc = a < 0 ? 0 : a > 10000 ? 10000 : a;
+        int hp = prefGetInt("PhiMeMod.retryHp", 100);
+        g_cfg.retryHp = hp < 1 ? 1 : hp > 999 ? 999 : hp;
+        int rule = prefGetInt("PhiMeMod.retryHpRule", HP_STRICT);
+        g_cfg.retryHpRule = rule < HP_STRICT || rule > HP_COMBO ? HP_STRICT : rule;
     }
     int* vols[3] = {&g_cfg.volTap, &g_cfg.volDrag, &g_cfg.volFlick};
     const char* volKeys[3] = {"PhiMeMod.volTap", "PhiMeMod.volDrag", "PhiMeMod.volFlick"};
@@ -82,6 +94,7 @@ void configSave() {
     prefSetInt("PhiMeMod.hideScore", g_cfg.hideScore ? 1 : 0);
     prefSetInt("PhiMeMod.offsetBar", g_cfg.offsetBar ? 1 : 0);
     prefSetInt("PhiMeMod.offsetSize", g_cfg.offsetSize);
+    prefSetInt("PhiMeMod.offsetTrail", g_cfg.offsetTrail ? 1 : 0);
     prefSetInt("PhiMeMod.earlyLate", g_cfg.earlyLate ? 1 : 0);
     prefSetInt("PhiMeMod.earlyLatePerfect", g_cfg.earlyLatePerfect ? 1 : 0);
     prefSetInt("PhiMeMod.practiceFlow", g_cfg.practiceFlow);
@@ -94,7 +107,12 @@ void configSave() {
     prefSetInt("PhiMeMod.skin", g_cfg.skin ? 1 : 0);
     prefSetInt("PhiMeMod.skinId", g_cfg.skinId);
     prefSetInt("PhiMeMod.maskOn", g_cfg.maskOn ? 1 : 0);
+    prefSetInt("PhiMeMod.sketchNoise", g_cfg.sketchNoise ? 1 : 0);
     prefSetInt("PhiMeMod.maskPct", g_cfg.maskPct);
+    prefSetInt("PhiMeMod.retryMode", g_cfg.retryMode);
+    prefSetInt("PhiMeMod.retryAcc", g_cfg.retryAcc);
+    prefSetInt("PhiMeMod.retryHp", g_cfg.retryHp);
+    prefSetInt("PhiMeMod.retryHpRule", g_cfg.retryHpRule);
     prefSetInt("PhiMeMod.volTap", g_cfg.volTap);
     prefSetInt("PhiMeMod.volDrag", g_cfg.volDrag);
     prefSetInt("PhiMeMod.volFlick", g_cfg.volFlick);
@@ -152,8 +170,9 @@ static void eachInList(Obj* list, F fn) {
 // Good/Bad on top of autoplay. We call CheckPause ourselves (so the pause button keeps working), then hide
 // "just touched" / "flicking" from the original Update and restore the real values right after it.
 static void hk_JC_Update(Obj* self, const MethodInfo* m) {
-    bool replay = resumeActive();  // resume preview: only the pause button, no note judging at all
-    if (!g_levelAuto && !replay) {
+    // resume preview and 回放 levels: only the pause button, no note judging by touch at all
+    bool replay = !courseClean() && (resumeActive() || replayLevelActive());
+    if (courseClean() || (!g_levelAuto && !replay)) {
         orig_JC_Update(self, m);
         return;
     }
@@ -234,16 +253,25 @@ static void badgeTick() {
 
 static void hk_NUM_Update(Obj* self, const MethodInfo* m) {
     PM_ONCE("hook alive: NoteUpdateManager.Update");
+    sketchBeforeNotes();
+    if (courseClean()) {  // the game's course mode: the game's own notes only
+        orig_NUM_Update(self, m);
+        return;
+    }
+    fakeBeforeNotes(self);  // 假键: kept away from judging during the update (before anything reads the note list)
     bool replay = resumeBeforeNotes(self);  // resume preview judges its own replay notes
+    bool replayed = replayBeforeNotes(self, replay);  // 回放: the recorded hits (records a normal play too)
     if (g_levelAuto) {
-        if (!replay) autoplayTick(self);
+        if (!replay && !replayed) autoplayTick(self);
         badgeTick();
     }
     // Critical mode runs the original itself (after autoplay set its flags), in one or two passes
     if (!critRunNotes(self, orig_NUM_Update, m, !replay)) {
-        PerfScope ps(PF_GAME_NOTES);
-        orig_NUM_Update(self, m);
-    }
+        { PerfScope ps(PF_GAME_NOTES); orig_NUM_Update(self, m); }
+        fakeAfterNotes(self);
+        sketchAfterNotes(self);
+    } else fakeAfterNotes(self);
+    replayAfterNotes(self);  // (before the resume restore: it reads what this update did)
     if (replay) resumeAfterNotes();
     practiceTickFromUpdate();
 }
@@ -265,29 +293,42 @@ static void showBadge() {
 
 static void hk_PC_Start(Obj* self, const MethodInfo* m) {
     configLoad();
-    g_levelAuto = g_cfg.autoplay || maskPreviewPending();  // the hide bar preview plays itself
+    sketchLevelStart(self);  // the frame callback handles the previous camera and the new level clock
+    bool replayLvl = replayLevelBegin();  // 回放 (from the result screen): never autoplay, never saved
+    g_levelAuto = !replayLvl && (g_cfg.autoplay || maskPreviewPending());  // the hide bar preview plays itself
     g_prevNow = -1e9f;
     LOG("level start, autoplay=%d", g_levelAuto);
     // autoplay and practice runs never save (sandbox set before the original Start, which may save). The game's own
     // course mode is never a practice level (1.3.2 and older: with 练习 on, its levels opened the section editor and
     // blocked the result screen, so the course could not go on, and its results were dropped)
+    // The game's own course mode is left completely alone: no sandbox, no autoplay, none of our level features
+    // (1.5.6: it crashed on the 2nd song with the mod's level features on)
     bool challenge = challengeRunning();
-    sandboxBegin(g_levelAuto || (g_cfg.practice && !challenge) || maskPreviewPending());
-    challengeBeforeLevel("level start");
+    if (challenge) g_levelAuto = false;
+    courseCleanLevel(challenge);
+    sandboxBegin(!challenge && (g_levelAuto || g_cfg.practice || maskPreviewPending() || replayLvl));
     orig_PC_Start(self, m);
     courseLevelStart(self);  // after the original: it knows by then whether this is the game's own challenge
-    if (!challenge && gameChallengeLevel() && g_cfg.practice && !g_levelAuto) {
+    if (!challenge && gameChallengeLevel()) {
+        g_levelAuto = false;
         sandboxBegin(false);  // its flag says challenge after all: its results are kept
-        LOG("level start: the game's course mode (seen after Start), practice and its sandbox off");
-    } else if (challenge && g_cfg.practice) {
-        LOG("level start: the game's course mode, practice off for this level");
+        courseCleanLevel(true);
+        LOG("level start: the game's course mode (seen after Start), sandbox off");
+    }
+    if (courseClean()) {
+        skinSoundsApply(false);  // the game's own hit sounds
+        LOG("level start: the game's course mode, mod features off");
+        return;
     }
     if (g_levelAuto && !maskPreviewPending()) showBadge();  // (not on the hide bar preview)
+    replayLevelStart(self);  // before practice: a replay level runs on its seek / speed machinery
     practiceLevelStart(self);
     hitsoundLevelStart(self);
+    latencyLevelStart(self);
     skipLevelStart(self);
     skinLevelStart(self);
     maskLevelStart(self);
+    retryLevelStart();
 }
 
 bool autoplayInstall() {

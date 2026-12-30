@@ -274,6 +274,14 @@ void saveAction(int action) {
         openLicense();
         return;
     }
+    if (action == SAVE_UPDATE) {
+        updatePick();
+        return;
+    }
+    if (action == SAVE_RETRY) {
+        retryOpenPage();
+        return;
+    }
     if (action == SAVE_B30) {
         b30Open();
         return;
@@ -284,6 +292,10 @@ void saveAction(int action) {
     }
     if (action == SAVE_LOG_CHECK) {
         logCheckOpen();
+        return;
+    }
+    if (action == SAVE_LATENCY) {
+        latencyOpen();
         return;
     }
     if (action == SAVE_LOGIN) {

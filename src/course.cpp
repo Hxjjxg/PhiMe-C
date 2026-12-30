@@ -161,7 +161,7 @@ static void setStatic(FieldInfo* f, float v) { il2cpp_field_static_set_value(f, 
 
 static void hk_PC_Update(Obj* self, const MethodInfo* m) {
     orig_PC_Update(self, m);
-    if (!g_levelCourse) return;
+    if (!g_levelCourse || courseClean()) return;
     if (K.pcChallenge >= 0 && fld<bool>(self, K.pcChallenge)) {  // the game's own challenge: hands off
         g_levelCourse = false;
         return;

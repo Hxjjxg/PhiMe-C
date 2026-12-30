@@ -587,7 +587,7 @@ static void aboutPage(Obj* page, float& y) {
     divider(page, y);
     y -= 20;
     y -= para(page, y, T("如果鸽游认为 PhiMe 有任何不妥，作者会第一时间配合处理。", "If Pigeon Games finds anything about PhiMe inappropriate, the author will cooperate right away."), 19, C_MUTED) + 8;
-    y -= para(page, y, T("第三方代码：stb_vorbis、stb_truetype（Sean Barrett，公共领域 / MIT）；dr_mp3、dr_flac（David Reid，公共领域 / MIT-0）。", "Third-party code: stb_vorbis, stb_truetype (Sean Barrett, public domain / MIT); dr_mp3, dr_flac (David Reid, public domain / MIT-0)."), 19, C_MUTED);
+    y -= para(page, y, T("第三方代码：stb_vorbis、stb_truetype（Sean Barrett，公共领域 / MIT）；dr_mp3、dr_flac（David Reid，公共领域 / MIT-0）。字体：霞鹜漫黑 LXGW Marker Gothic（SIL OFL 1.1）。", "Third-party code: stb_vorbis, stb_truetype (Sean Barrett, public domain / MIT); dr_mp3, dr_flac (David Reid, public domain / MIT-0). Font: LXGW Marker Gothic (SIL OFL 1.1)."), 19, C_MUTED);
 }
 
 // ---- 账号: the TapTap login (PhiMe's QR login where the game's own one is refused) ----
@@ -646,6 +646,12 @@ static void pageBody(Obj* page, float& y) {
         return;
     }
     if (g_tab == 0) {
+        if (updateAvailable()) {  // first on the first page: easy to find
+            y -= 10 + 52;
+            actionRow(page, y, T("一键更新 mod", "Update the mod"), T("选择新的 libPhiMeMod .so 文件，自动改名放好，重启生效", "Pick the new libPhiMeMod .so: it is renamed and put in place"), nullptr, 0, T("选择文件", "Pick"), SAVE_UPDATE);
+            y -= 52 + 10;
+            divider(page, y);
+        }
         y -= 10 + 52;
         actionRow(page, y, T("B30 成绩", "Best 30"), T("Best 27 + Phi 3、单曲 RKS 和推分准度", "Best 27 + Phi 3, single RKS and the accuracy for +0.01"), nullptr, 0, T("查看", "Open"), SAVE_B30);
         y -= 52 + 10;
@@ -656,6 +662,14 @@ static void pageBody(Obj* page, float& y) {
         divider(page, y);
         y -= 10 + 52;
         toggleRow(page, y, T("练习模式", "Practice mode"), T("进入谱面直接打开选段；不会结算（选歌界面也有开关）", "Opens the section picker; results are never saved"), &g_cfg.practice);
+        y -= 52 + 10;
+        divider(page, y);
+        y -= 10 + 52;
+        actionRow(page, y, T("自动重开", "Auto restart"), T("非 FC / 非 AP / ACC 门槛 / 推分：达不到就自动重开", "Not FC / not AP / an ACC limit / your best: starts over when out of reach"), nullptr, 0, T("设置", "Set"), SAVE_RETRY);
+        y -= 52 + 10;
+        divider(page, y);
+        y -= 10 + 52;
+        actionRow(page, y, T("延迟分析", "Latency check"), latencySummary(), nullptr, 0, T("查看", "View"), SAVE_LATENCY);
         y -= 52 + 10;
         divider(page, y);
         y -= 10 + 52;
@@ -708,6 +722,8 @@ static void pageBody(Obj* page, float& y) {
         y -= 52 + 4 + 30;
         offSizeRow(page, y);
         y -= 30 + 4 + 52;
+        toggleRow(page, y, T("视觉暂留", "Afterimages"), T("每次打击在偏移条上留下一个小刻度，几秒内慢慢变淡", "Each hit leaves a small tick on the bar that fades over a few seconds"), &g_cfg.offsetTrail);
+        y -= 104;
         toggleRow(page, y, T("EARLY / LATE 提示", "EARLY / LATE"), T("Good 和 Bad 时在连击下方提示偏早还是偏晚", "Says early or late under the combo on a Good or Bad"), &g_cfg.earlyLate);
         y -= 104;
         toggleRow(page, y, T("小 P 也提示", "On small Perfects too"), T("不是大 P 的 Perfect（±40 ms 外）也提示 EARLY / LATE", "Also for Perfects outside the 40 ms Critical window"), &g_cfg.earlyLatePerfect);
@@ -723,6 +739,10 @@ static void pageBody(Obj* page, float& y) {
         maskRow(page, y);
         y -= 30 + 10 + 52;
         actionRow(page, y, T("预览调整", "Adjust in a preview"), T("在 Rrhar'il AT 的 1:22 处拖动调整遮罩高度", "Drag the band's height over Rrhar'il AT from 1:22"), nullptr, 0, T("开始", "Start"), SAVE_MASK_PREVIEW);
+        y -= 52 + 10;
+        divider(page, y);
+        y -= 10 + 52;
+        toggleRow(page, y, T("手绘噪域", "Hand-drawn noise"), T("噪域换成手绘纸面风格（实验，只为高性能设备）", "Noise blocks drawn in the hand-drawn paper style (experimental, fast devices only)"), &g_cfg.sketchNoise);
         y -= 52 + 10;
         divider(page, y);
         y -= 34;

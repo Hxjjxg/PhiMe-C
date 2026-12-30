@@ -96,7 +96,7 @@ static bool readAll(const char* path, uint8_t** out, uint32_t* n) {
     int fd = open(path, 0);
     if (fd < 0) return false;
     long len = lseek(fd, 0, 2);
-    if (len <= 0 || len > 64L * 1024 * 1024) {
+    if (len <= 0 || len > 256L * 1024 * 1024) {  // (skinpack.cpp takes up to 256 MiB)
         close(fd);
         return false;
     }
@@ -228,7 +228,65 @@ static Obj* keep(Obj* o) {
     if (o && S.hideFlags) callm<void>(S.hideFlags, o, 32);  // HideFlags.DontUnloadUnusedAsset
     return o;
 }
-static Obj* makeTexture(const SkinBlob& b) {
+// Pictures over 4096 px (or what the device takes) are shrunk on the GPU: blit into a smaller render texture and
+// read it back. *k = the factor (1 = as it was); b.w / b.h follow the new size.
+static struct {
+    const MethodInfo *texW, *texH, *maxSize, *rtGet, *rtRelease, *rtActive, *rtSetActive, *blit, *readPixels;
+} K;
+static Obj* shrinkTexture(Obj* tex, SkinBlob& b, float* k) {
+    *k = 1;
+    if (!K.texW || !K.texH) return tex;
+    int W = callm<int>(K.texW, tex), H = callm<int>(K.texH, tex), lim = 4096;
+    if (K.maxSize) {
+        int m = callm<int>(K.maxSize);
+        if (m >= 1024 && m < lim) lim = m;
+    }
+    if (W <= lim && H <= lim) return tex;
+    if (!K.rtGet || !K.rtRelease || !K.rtActive || !K.rtSetActive || !K.blit || !K.readPixels) {
+        LOG("skin: a %dx%d picture is over %d px and the GPU shrink is not available: used as it is", W, H, lim);
+        return tex;
+    }
+    float s = (float)lim / (W > H ? W : H);
+    int w = (int)(W * s + 0.5f), h = (int)(H * s + 0.5f);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    int depth = 0;
+    Obj* rt = callm<Obj*>(K.rtGet, w, h, depth);
+    if (!rt) return tex;
+    Obj* prev = callm<Obj*>(K.rtActive);
+    callm<void>(K.blit, tex, rt);
+    callm<void>(K.rtSetActive, rt);
+    Obj* small = il2cpp_object_new(S.Texture2D);
+    callm<void>(S.texCtor, small, w, h);
+    callm<void>(K.readPixels, small, Rect{0, 0, (float)w, (float)h}, 0, 0);
+    callm<void>(S.texApply, small);
+    callm<void>(K.rtSetActive, prev);
+    callm<void>(K.rtRelease, rt);
+    destroy(tex);
+    LOG("skin: a %dx%d picture shrunk to %dx%d on the GPU (limit %d)", W, H, w, h, lim);
+    b.w = w, b.h = h;
+    *k = (float)w / W;
+    return small;
+}
+// Sprite.Create through the runtime: a rect it refuses throws, and a throw out of a direct call silently ended the
+// whole import (1.5.10 log: a 4096 px hit_fx in 7 x 7 frames, 585.14 px each; float rounding put the last frame
+// 0.0002 px outside the picture). Null when it fails, logged.
+static Obj* spriteSafe(Obj* tex, Rect r, Vec2 pivot, float ppu) {
+    unsigned extrude = 0;
+    int meshType = 0;
+    Vec4 border{0, 0, 0, 0};
+    void* args[] = {tex, &r, &pivot, &ppu, &extrude, &meshType, &border};
+    bool ok = false;
+    Obj* s = invokeObj(S.spriteCreate, nullptr, args, &ok);
+    if (!ok || !s) {
+        static int logged = 0;
+        if (logged++ < 6) LOG("skin: Sprite.Create refused %.2f,%.2f %.2fx%.2f (ppu %.1f)", r.x, r.y, r.w, r.h, ppu);
+        return nullptr;
+    }
+    return s;
+}
+static Obj* makeTexture(SkinBlob& b, float* k) {
+    *k = 1;
     if (!b.data || !b.size) return nullptr;
     Obj* tex = il2cpp_object_new(S.Texture2D);
     callm<void>(S.texCtor, tex, 2, 2);
@@ -240,6 +298,7 @@ static Obj* makeTexture(const SkinBlob& b) {
     bool ok;
     Obj* r = invokeObj(S.loadImage, nullptr, args, &ok);
     if (!ok || !r || !*(bool*)((char*)r + sizeof(Il2CppObject))) return nullptr;  // boxed bool
+    tex = shrinkTexture(tex, b, k);
     if (S.texWrap) callm<void>(S.texWrap, tex, 1);  // clamp: no bleeding at the edges
     keep(tex);
     return tex;
@@ -254,7 +313,12 @@ static bool loadPack(const uint8_t* zip, uint32_t n, SkinResult* res) {
     bool ok = true;
     for (int i = 0; i < SK_SND_CLICK && ok; i++) {
         if (!p.files[i].data) continue;
-        tex[i] = makeTexture(p.files[i]);
+        float k;
+        tex[i] = makeTexture(p.files[i], &k);
+        if (k != 1 && (i == SK_HOLD || i == SK_HOLD_MH)) {  // the atlas cuts are in the picture's pixels
+            int* cut[2] = {i == SK_HOLD ? &p.holdTop : &p.holdTopMH, i == SK_HOLD ? &p.holdBottom : &p.holdBottomMH};
+            for (int* v : cut) *v = (int)(*v * k + 0.5f);
+        }
         if (!tex[i]) {
             res->err = SKE_BAD_IMAGE;
             snprintf(res->detail, sizeof res->detail, "image %d could not be decoded", i);
@@ -272,13 +336,22 @@ static bool loadPack(const uint8_t* zip, uint32_t n, SkinResult* res) {
         g_frameN = 0;
         const SkinBlob& fx = p.files[SK_HIT_FX];
         int cols = p.hitFxCols, rows = p.hitFxRows;
-        float fw = (float)fx.w / cols, fh = (float)fx.h / rows;
+        // frames on whole pixels: a size that does not divide (4096 / 7) leaves frames a pixel apart in size, never
+        // a rect outside the picture
+        int bad = 0;
         for (int r = 0; r < rows && g_frameN < 256; r++)
             for (int c = 0; c < cols && g_frameN < 256; c++) {
-                Rect rc{c * fw, fx.h - (r + 1) * fh, fw, fh};
-                Obj* s = callm<Obj*>(S.spriteCreate, tex[SK_HIT_FX], rc, Vec2{0.5f, 0.5f}, 100.f, 0u, 0, Vec4{0, 0, 0, 0});
+                int x0 = c * fx.w / cols, x1 = (c + 1) * fx.w / cols;
+                int y0 = r * fx.h / rows, y1 = (r + 1) * fx.h / rows;  // from the top
+                Rect rc{(float)x0, (float)(fx.h - y1), (float)(x1 - x0), (float)(y1 - y0)};
+                Obj* s = spriteSafe(tex[SK_HIT_FX], rc, Vec2{0.5f, 0.5f}, 100.f);
+                if (!s) {
+                    bad++;
+                    continue;
+                }
                 g_frames[g_frameN++].set(keep(s));
             }
+        if (bad) LOG("skin: %d of %d hit effect frames could not be made", bad, cols * rows);
         for (int i = 0; i < 2; i++) g_bodyTex[i].clear();
         for (int i = 0; i < g_mapN; i++) g_map[i].from.clear(), g_map[i].to.clear();
         g_mapN = 0;  // a new pack: new sprites
@@ -459,7 +532,8 @@ static Obj* makeStandIn(Obj* orig, int role, bool mh) {
         if (r.h < 1) return nullptr;
     }
     Vec2 pivot{pv.x / o.w, pv.y / o.h};
-    return keep(callm<Obj*>(S.spriteCreate, tex, r, pivot, nppu, 0u, 0, Vec4{0, 0, 0, 0}));
+    Obj* s = spriteSafe(tex, r, pivot, nppu);
+    return s ? keep(s) : nullptr;
 }
 // The game's plain hold tail of this level. The game has no multi-hit tail: CreateNote swaps only noteImages[0] and
 // [1] (head, body) for a multi-hit hold and keeps the shared tail [2]. Skins draw hold_mh.png's tail there too.
@@ -497,6 +571,15 @@ static void learn(Obj* orig, int role, bool mh) {
 // the game's multi-hit sprites of this level (read from the judge lines before they get ours)
 static Handle g_hl[5];
 static Obj* g_hlRaw[5];  // the same, raw (see MapE)
+Obj* skinOriginalSprite(Obj* sprite) {
+    for (int i=0;i<g_mapN;i++)
+        if (g_map[i].rt==sprite && alive(g_map[i].rf)) return g_map[i].rf;
+    if (alive((Obj*)g_endOrig.get()) && sprite && isStandIn(sprite)) {
+        for (int i=0;i<g_siN;i++)
+            if (g_si[i].raw==sprite && g_si[i].role==R_END) return (Obj*)g_endOrig.get();
+    }
+    return sprite;
+}
 static bool isHL(Obj* s) {
     for (Obj* h : g_hlRaw)
         if (h && h == s) return true;
@@ -949,7 +1032,8 @@ static void skinSettingFrame(void*) {
         if (!alive((Obj*)g_uiTap.get())) {
             Obj* tex = (Obj*)g_tex[SK_CLICK].get();
             float w = (float)g_info.files[SK_CLICK].w, h = (float)g_info.files[SK_CLICK].h;
-            if (alive(tex)) g_uiTap.set(keep(callm<Obj*>(S.spriteCreate, tex, Rect{0, 0, w, h}, Vec2{0.5f, 0.5f}, 100.f, 0u, 0, Vec4{0, 0, 0, 0})));
+            Obj* sp = alive(tex) ? spriteSafe(tex, Rect{0, 0, w, h}, Vec2{0.5f, 0.5f}, 100.f) : nullptr;
+    if (sp) g_uiTap.set(keep(sp));
         }
         Obj* s = (Obj*)g_uiTap.get();
         if (alive(s) && callm<Obj*>(S.imgGetSprite, img) != s) callm<void>(S.imgSprite, img, s);
@@ -1043,15 +1127,18 @@ static const char* errText(SkinError e) {
 static void imported(int status, const char* path, const char* name) {
     if (status == 0) return;
     if (status < 0 || !path) {
+        LOG("skin: import: the picker failed (%s)", name ? name : "?");
         saveMessage(T("没能打开文件", "Could not open the file"), name ? name : "");
         return;
     }
     uint8_t* b;
     uint32_t n;
     if (!readAll(path, &b, &n)) {
-        saveMessage(T("没能读取文件", "Could not read the file"), T("文件为空、太大（超过 64 MB）或无法读取。", "The file is empty, too big (over 64 MB) or unreadable."));
+        LOG("skin: import: %s could not be read (empty, over 256 MiB, or unreadable)", name ? name : path);
+        saveMessage(T("没能读取文件", "Could not read the file"), T("文件为空、太大（超过 256 MB）或无法读取。", "The file is empty, too big (over 256 MB) or unreadable."));
         return;
     }
+    LOG("skin: import: %s, %u bytes", name ? name : path, n);
     SkinResult res;
     char msg[700];
     if (!loadPack(b, n, &res)) {
@@ -1065,6 +1152,7 @@ static void imported(int status, const char* path, const char* name) {
     int id = libAdd(b, n, g_name, g_author);
     free(b);
     if (!id) {
+        LOG("skin: import: %s read fine but could not be kept (%d of %d packs in the library)", name ? name : path, g_libN, kLibMax);
         g_loaded = false;  // the textures are of a pack we could not keep
         g_loadedId = 0;
         saveMessage(T("没能保存皮肤包", "Could not keep the skin"), g_libN >= kLibMax ? T("最多 16 个皮肤包，先删掉几个吧。", "16 packs at most: delete some first.") : T("写入失败，存储空间可能不足。", "Writing failed; storage may be full."));
@@ -1202,6 +1290,19 @@ bool skinInstall() {
     S.Color32 = findClass("UnityEngine", "Color32");
     S.loadImage = findMethod(IC, "LoadImage", 3);
     S.texWrap = Tex ? findMethod(Tex, "set_wrapMode", 1) : nullptr;
+    K.texW = Tex ? findMethod(Tex, "get_width", 0) : nullptr;
+    K.texH = Tex ? findMethod(Tex, "get_height", 0) : nullptr;
+    Il2CppClass* SI = findClass("UnityEngine", "SystemInfo");
+    Il2CppClass* RT = findClass("UnityEngine", "RenderTexture");
+    Il2CppClass* Gfx = findClass("UnityEngine", "Graphics");
+    K.maxSize = SI ? findMethod(SI, "get_maxTextureSize", 0) : nullptr;
+    K.rtGet = RT ? findMethod(RT, "GetTemporary", 3, IL2CPP_TYPE_I4) : nullptr;
+    K.rtRelease = RT ? findMethod(RT, "ReleaseTemporary", 1) : nullptr;
+    K.rtActive = RT ? findMethod(RT, "get_active", 0) : nullptr;
+    K.rtSetActive = RT ? findMethod(RT, "set_active", 1) : nullptr;
+    const char* blitSig[2] = {"Texture", "RenderTexture"};
+    K.blit = Gfx ? findMethodSig(Gfx, "Blit", 2, blitSig) : nullptr;
+    K.readPixels = findMethod(S.Texture2D, "ReadPixels", 3);
     S.spriteCreate = findMethod(Sprite, "Create", 7);
     S.spRect = findMethod(Sprite, "get_rect", 0);
     S.spPPU = findMethod(Sprite, "get_pixelsPerUnit", 0);

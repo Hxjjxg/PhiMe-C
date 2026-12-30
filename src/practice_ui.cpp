@@ -2,7 +2,7 @@
 //   two fingers: zoom around the pinch centre     one finger on an end point: drag it
 //   one finger elsewhere on the timeline: pan     while dragging an end point the backdrop turns clear and
 //   the chart jumps to that time so you can see where you are.
-// Plus a speed slider (0.05x - 2x, step 0.05), a note flow slider (0.5x - 20x, logarithmic, with a mark where
+// Plus a speed slider (0.05x - 2x, step 0.01), a note flow slider (0.5x - 20x, logarithmic, with a mark where
 // flow x speed = 1 that the knob snaps to), AB-loop and keep-pitch switches, 取消 / 开始练习.
 #include "practice.h"
 
@@ -89,8 +89,8 @@ static float logS(float v) {  // ln v, Newton on expS
 static float flowF(float v) { return clampf(logS(v / kFlowMin) / logS(kFlowMax / kFlowMin), 0, 1); }
 static float flowAt(float f) { return kFlowMin * expS(clampf(f, 0, 1) * logS(kFlowMax / kFlowMin)); }
 static float flowCancel() { return clampf(1.f / g_prac.speed, kFlowMin, kFlowMax); }  // flow x speed = 1
-static float flowRound(float v) {  // 0.05 steps below 2x, 0.1 below 5x, 0.5 above
-    float step = v < 2 ? 0.05f : v < 5 ? 0.1f : 0.5f;
+static float flowRound(float v) {  // dragging: 0.01 steps below 2x, 0.05 below 5x, 0.1 above
+    float step = v < 2 ? 0.01f : v < 5 ? 0.05f : 0.1f;
     return clampf((float)(int)(v / step + 0.5f) * step, kFlowMin, kFlowMax);
 }
 static bool flowIsCancel() {
@@ -260,19 +260,20 @@ static Vec2 sheetToCanvas(float anchorX, Vec2 pos) {
 
 // ---------- buttons ----------
 static void onSpeedStep(void* user) {
-    float d = user ? 0.05f : -0.05f;
-    g_prac.speed = clampf((float)(int)((g_prac.speed + d) * 20 + 0.5f) / 20, 0.05f, 2.0f);
+    float d = user ? 0.01f : -0.01f;
+    g_prac.speed = clampf((float)(int)((g_prac.speed + d) * 100 + 0.5f) / 100, 0.05f, 2.0f);
     paintSpeed();
     practiceSaveSettings();
 }
-// −/+ walk through round values, with the 抵消 value in between
+// −/+ step 0.05 below 2x, 0.1 below 5x, 0.5 above (on the grid of that step), stopping at the 抵消 value
 static void onFlowStep(void* user) {
-    static const float nice[] = {0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1, 1.2f, 1.5f, 2, 2.5f, 3, 4, 5, 6, 8, 10, 12, 15, 20};
-    float v = g_prac.flow, c = flowCancel(), best = user ? kFlowMax : kFlowMin;
-    for (float n : nice) {
-        if (user && n > v + 0.006f && n < best) best = n;
-        if (!user && n < v - 0.006f && n > best) best = n;
-    }
+    float v = g_prac.flow, c = flowCancel();
+    float step = user ? (v < 2 - 0.006f ? 0.05f : v < 5 - 0.006f ? 0.1f : 0.5f)
+                      : (v <= 2 + 0.006f ? 0.05f : v <= 5 + 0.006f ? 0.1f : 0.5f);
+    float k = v / step;  // the next grid value above / below v (v itself may be off the grid, e.g. dragged)
+    int lo = (int)(k + 0.001f), hi = (int)(k - 0.001f);
+    if ((float)hi < k - 0.001f) hi++;  // ceil
+    float best = clampf((float)(user ? lo + 1 : hi - 1) * step, kFlowMin, kFlowMax);
     if (user && c > v + 0.006f && c < best) best = c;
     if (!user && c < v - 0.006f && c > best) best = c;
     g_prac.flow = best;
@@ -578,7 +579,7 @@ void editorTick(float dt) {
             changed = true;
         } else if (g_gesture == G_SPEED) {
             float f = clampf((p.x - spLeft()) / g_SW, 0, 1);
-            float sp = (float)(int)((0.05f + f * 1.95f) * 20 + 0.5f) / 20;
+            float sp = (float)(int)((0.05f + f * 1.95f) * 100 + 0.5f) / 100;
             if (sp != g_prac.speed) {
                 g_prac.speed = clampf(sp, 0.05f, 2.0f);
                 paintSpeed();

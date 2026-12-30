@@ -79,6 +79,10 @@ static int g_matN = 0;
 
 bool critEnabled() { return g_cfg.critical && C.ok && !g_cfg.skin; }  // skins have no Critical / Perfect variants
 int critCount() { return g_crit; }
+void critSetCount(int crit, int perfect) {
+    g_crit = crit < 0 ? 0 : crit > perfect ? perfect : crit;
+    g_lastPerfect = perfect;
+}
 
 static bool listOf(Obj* list, Obj*** out, int* size) {
     *size = 0;
@@ -308,10 +312,12 @@ static Obj* origClone(Obj* src) {
     return c;
 }
 static Obj* hk_clone(Obj* src) {
+    if (courseClean()) return o_clone(src);  // the game's course mode: the game's own effects
     uint64_t t0 = perfNow();
     g_cloneOrigNs = 0;
     Obj* c = cloneInner(src);
     uiFadeOnClone(src, c);  // the game's scene wipe goes above our canvases
+    sketchOnClone(src, c);
     uint64_t total = perfNow() - t0;
     perfAdd(PF_CLONE, total > g_cloneOrigNs ? total - g_cloneOrigNs : 0);
     return c;
@@ -526,6 +532,7 @@ bool critRunNotes(Obj* num, void (*orig)(Obj*, const MethodInfo*), const MethodI
     uint64_t o0 = perfNow();
     orig(num, m);
     uint64_t o1 = perfNow();
+    sketchAfterNotes(num);
     perfAdd(PF_GAME_NOTES, o1 - o0);
     tOrig += o1 - o0;
     g_fxMode = 0;
@@ -648,6 +655,19 @@ static void lineFrame(void*) {
     bool apFc = li && (C.liApFc < 0 || fld<bool>(li, C.liApFc));
     bool clean = fld<int>(sc, C.scBad) + fld<int>(sc, C.scMiss) == 0;
     int perfect = fld<int>(sc, C.scPerfect), good = fld<int>(sc, C.scGood);
+    // (diagnostics, a few per level) why the lines lost their AP / FC colour: practice retries came out white
+    static Obj* diagPc = nullptr;
+    static int diagN = 0;
+    static bool diagWas = true;
+    if (pc != diagPc) diagPc = pc, diagN = 0, diagWas = true;
+    bool colourOn = apFc && clean;
+    if (colourOn != diagWas && diagN < 4) {
+        diagN++;
+        LOG("critical: judge lines %s AP/FC colour at %.2f s: indicator %s, Perfect %d Good %d Bad %d Miss %d, practice %d",
+            colourOn ? "back to" : "lose", timeSinceLevelLoad(), li ? (apFc ? "on" : "OFF") : "(no LevelInformation)",
+            perfect, good, fld<int>(sc, C.scBad), fld<int>(sc, C.scMiss), g_cfg.practice ? 1 : 0);
+    }
+    diagWas = colourOn;
     // our colour while it is ours to give: Critical shown (AP+ gold / AP orange / FC blue) or a skin's
     bool ours = false;
     Color mine{1, 1, 1, 1}, skin[2];
@@ -697,6 +717,22 @@ static void lineFrame(void*) {
         Color out{shown.r, shown.g, shown.b, cur.a};
         if (out.r != cur.r || out.g != cur.g || out.b != cur.b) callm<void>(C.srSetColor, sr, out);
         last = out;
+    }
+    // (diagnostics) the game's own colour of the first line going white / coloured
+    static Obj* gamePc = nullptr;
+    static int gameN = 0, gameWhite = -1;
+    if (pc != gamePc) gamePc = pc, gameN = 0, gameWhite = -1;
+    if (n > 0 && g_lInit[0] && gameN < 4) {
+        Color g = g_lGame[0];
+        int white = g.b > 0.85f && g.r > 0.85f && g.g > 0.85f ? 1 : 0;
+        if (white != gameWhite) {
+            if (gameWhite >= 0 || white) {
+                gameN++;
+                LOG("critical: the game paints judge line 0 %s (%.2f %.2f %.2f) at %.2f s; ours %d, counts clean %d",
+                    white ? "WHITE" : "coloured", g.r, g.g, g.b, timeSinceLevelLoad(), ours ? 1 : 0, clean ? 1 : 0);
+            }
+            gameWhite = white;
+        }
     }
 }
 

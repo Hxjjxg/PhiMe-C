@@ -175,6 +175,7 @@ bool pickerOpen(int type, const char*, PickDone done) {
     ObjId P = cls("UIDocumentPickerViewController"), UT = cls("UTType");
     const char* ids[2] = {"public.zip-archive", nullptr};
     if (type == PICK_JSON) ids[0] = "public.json", ids[1] = "public.text";
+    if (type == PICK_ANY) ids[1] = "public.data";  // .pez and other unknown extensions
     ObjId picker = nullptr;
     if (UT && msg<bool>(P, "instancesRespondToSelector:", O.sel("initForOpeningContentTypes:asCopy:"))) {
         ObjId t[2];
@@ -414,6 +415,8 @@ static bool startJava(int mode, const char* const* mimes, int nm, const char* na
 bool pickerOpen(int type, const char* copyTo, PickDone done) {
     static const char* const zip[] = {"application/zip", "application/x-zip-compressed", "application/octet-stream"};
     static const char* const json[] = {"application/json", "text/plain", "application/octet-stream"};
+    static const char* const any[] = {"*/*"};  // .pez has no MIME type of its own
+    if (type == PICK_ANY) return startJava(0, any, 1, "", copyTo, done);
     return startJava(0, type == PICK_JSON ? json : zip, 3, "", copyTo, done);
 }
 

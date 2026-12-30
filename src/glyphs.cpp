@@ -46,7 +46,7 @@ const char* serifFontName();  // assets.cpp: which Latin font this build carries
 
 namespace glyphs {
 
-enum { F_SERIF_R, F_SERIF_B, F_CJK_R, F_CJK_B, F_N };
+enum { F_SERIF_R, F_SERIF_B, F_CJK_R, F_CJK_B, F_MARKER, F_N };
 static stbtt_fontinfo g_f[F_N];
 static float g_ascent[F_N], g_descent[F_N], g_gap[F_N];  // per em
 static int g_state = 0;
@@ -60,7 +60,10 @@ bool ready() {
         const char* name;
         if (!unity::embeddedFont(i, &d, &n, &name) || !stbtt_InitFont(&g_f[i], d, stbtt_GetFontOffsetForIndex(d, 0))) {
             LOG("glyphs: font %d did not load", i);
-            return false;
+            if (i != F_MARKER) return false;
+            g_f[i] = g_f[F_SERIF_R];  // the hand-drawn HUD font is optional: the serif face instead
+            g_ascent[i] = g_ascent[F_SERIF_R], g_descent[i] = g_descent[F_SERIF_R], g_gap[i] = g_gap[F_SERIF_R];
+            continue;
         }
         int a, de, g;
         stbtt_GetFontVMetrics(&g_f[i], &a, &de, &g);
@@ -94,9 +97,9 @@ struct G {
 };
 
 // the face for a character: serif when it has it, else CJK (bold where possible)
-static void pick(int cp, bool bold, G* g) {
+static void pick(int cp, bool bold, G* g, bool marker) {
     g->synth = false;
-    int sf = bold ? F_SERIF_B : F_SERIF_R;
+    int sf = marker ? F_MARKER : bold ? F_SERIF_B : F_SERIF_R;
     int gi = stbtt_FindGlyphIndex(&g_f[sf], cp);
     if (gi) {
         g->face = sf, g->glyph = gi;
@@ -139,13 +142,14 @@ struct Layout {
 
 static float scaleOf(int face, float px) { return stbtt_ScaleForMappingEmToPixels(&g_f[face], px); }
 
-static bool layout(const char* s, float px, bool bold, float wrap, Layout* L) {
+static bool layout(const char* s, float px, bool bold, float wrap, Layout* L, bool marker) {
     int cap = (int)strlen(s) + 1;
     L->g = (G*)malloc(sizeof(G) * cap);
     if (!L->g) return false;
     // shared line box: the larger of the two families
     float asc = g_ascent[F_SERIF_R] > g_ascent[F_CJK_R] ? g_ascent[F_SERIF_R] : g_ascent[F_CJK_R];
     float desc = g_descent[F_SERIF_R] < g_descent[F_CJK_R] ? g_descent[F_SERIF_R] : g_descent[F_CJK_R];
+    if (marker) { asc=g_ascent[F_MARKER]; desc=g_descent[F_MARKER]; }
     L->asc = asc * px;
     L->desc = -desc * px;
     L->lineH = (asc - desc) * px * 1.05f;
@@ -158,7 +162,7 @@ static bool layout(const char* s, float px, bool bold, float wrap, Layout* L) {
             L->n++;
             continue;
         }
-        pick(g.cp, bold, &g);
+        pick(g.cp, bold, &g, marker);
         int adv, lsb;
         stbtt_GetGlyphHMetrics(&g_f[g.face], g.glyph, &adv, &lsb);
         g.adv = adv * scaleOf(g.face, px);
@@ -210,10 +214,10 @@ static bool layout(const char* s, float px, bool bold, float wrap, Layout* L) {
     return true;
 }
 
-float measure(const char* s, float px, bool bold, float wrap, float* height) {
+float measure(const char* s, float px, bool bold, float wrap, float* height, bool marker) {
     if (!ready() || !s) return 0;
     Layout L;
-    if (!layout(s, px, bold, wrap, &L)) return 0;
+    if (!layout(s, px, bold, wrap, &L, marker)) return 0;
     float w = 0;
     for (int i = 0; i < L.lines; i++)
         if (L.lineW[i] > w) w = L.lineW[i];
@@ -224,11 +228,11 @@ float measure(const char* s, float px, bool bold, float wrap, float* height) {
 // draws `s` at `px` into a new RGBA image (white, coverage in alpha, top row first) with `pad` px around it.
 // align: 0 left, 1 centre, 2 right (each line in the widest one). Free *rgba with free().
 bool render(const char* s, float px, bool bold, float wrap, int align, int pad, unsigned char** rgba, int* w, int* h,
-            float* textW, float* textH) {
+            float* textW, float* textH, bool marker) {
     *rgba = nullptr;
     if (!ready() || !s || px < 1) return false;
     Layout L;
-    if (!layout(s, px, bold, wrap, &L)) return false;
+    if (!layout(s, px, bold, wrap, &L, marker)) return false;
     float maxW = 0;
     for (int i = 0; i < L.lines; i++)
         if (L.lineW[i] > maxW) maxW = L.lineW[i];

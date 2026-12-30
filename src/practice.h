@@ -12,6 +12,7 @@ struct PracticeSession {
     float flow = 1;        // note flow speed 0.5 .. 20 (LevelInformation.Speed x this while a section runs)
     bool loop = false;
     bool keepPitch = true;
+    bool replay = false;   // this level is a replay (replay.cpp): no editor, seeks / speed / pause from its bar
 };
 extern PracticeSession g_prac;
 
@@ -23,6 +24,11 @@ void practiceSaveSettings();     // persist speed / loop / keepPitch
 void practiceAudioJump(float clip);  // the music was moved to clip time `clip` (resume replay)
 const char* practiceSongKey();       // the music's Addressables key ("" before the song is known)
 float practiceClipOffset();          // clip time = chart time + this
+// replay levels
+void practiceReplaySeek(float t);    // chart + music at t (notes before t not made again), keeps playing / paused
+void practiceReplaySpeed(float s);   // 0.5 .. 2
+void practiceReplayPlay(bool play);  // video-player pause / go on (the game's pause menu stays hidden)
+void replayReachedEnd();             // replay.cpp: the song is over (pause there, show the bar)
 
 // practice_ui.cpp
 void editorOpen();

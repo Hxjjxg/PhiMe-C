@@ -551,7 +551,7 @@ static bool parseInfo(const SkinBlob& info, SkinPack& pack, SkinResult* r) {
                     if (!a || !b || a > 64 || b > 64) break;
                     pack.hitFxCols = int(a); pack.hitFxRows = int(b);
                 } else {
-                    if (a > 4096 || b > 4096) break;
+                    if (a > 16384 || b > 16384) break;
                     if (keyIs(key, "holdAtlasMH")) { pack.holdTopMH = int(a); pack.holdBottomMH = int(b); mh = true; }
                     else { pack.holdTop = int(a); pack.holdBottom = int(b); }
                 }
@@ -637,7 +637,7 @@ static int soundKind(const SkinBlob& b) {
 struct FreeLater { void* p; ~FreeLater() { free(p); } };
 
 static bool load(const uint8_t* z, uint32_t size, SkinPack& p, SkinResult* r) {
-    if (size > 64u * 1024 * 1024) return fail(r, SKE_TOO_BIG, "ZIP input exceeds 64 MiB");
+    if (size > 256u * 1024 * 1024) return fail(r, SKE_TOO_BIG, "ZIP input exceeds 256 MiB");
     Entry* entries = nullptr;
     int count = 0; uint32_t cd = 0;
     bool dirOk = directory(z, size, entries, count, cd, r);
@@ -681,7 +681,7 @@ static bool load(const uint8_t* z, uint32_t size, SkinPack& p, SkinResult* r) {
         int e = i <= SK_FILE_COUNT ? chosen[i] : sound[(i - SK_FILE_COUNT - 1) / 4][(i - SK_FILE_COUNT - 1) % 4];
         if (e < 0) continue;
         uint32_t n = entries[e].size;
-        if (n > 32u * 1024 * 1024 || n > 96u * 1024 * 1024 - total)
+        if (n > 128u * 1024 * 1024 || n > 256u * 1024 * 1024 - total)
             return fail(r, SKE_TOO_BIG, i <= SK_FILE_COUNT ? names[i] : "sound");
         total += n;
     }
@@ -700,12 +700,13 @@ static bool load(const uint8_t* z, uint32_t size, SkinPack& p, SkinResult* r) {
         if (!extract(z, cd, entries[chosen[i]], p.files[i], name, r)) return false;
         SkinBlob& b = p.files[i];
         uint32_t w = 0, h = 0;
-        bool good = imageSize(b.data, b.size, w, h) && w && h && w <= 4096 && h <= 4096;
+        // up to 16384 px: skin.cpp shrinks anything over 4096 on the GPU when it loads the pack
+        bool good = imageSize(b.data, b.size, w, h) && w && h && w <= 16384 && h <= 16384;
         bool optional = i == SK_CLICK_MH || i == SK_DRAG_MH || i == SK_FLICK_MH || i == SK_HOLD_MH;
         if (!good && !optional) return fail(r, SKE_BAD_IMAGE, name);
         if (!good) {  // a broken multi-hit image: fall back to the plain one
             free(b.data); b = SkinBlob{};
-            snprintf(note, sizeof note, "%s skipped: not a PNG/JPEG up to 4096 px", name); warn(r, note);
+            snprintf(note, sizeof note, "%s skipped: not a PNG/JPEG up to 16384 px", name); warn(r, note);
             continue;
         }
         b.w = int(w); b.h = int(h);

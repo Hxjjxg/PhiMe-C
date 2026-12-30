@@ -1647,6 +1647,12 @@ static void detailsFrame(void*) {
     cardTick();
 }
 
+// the game's course mode: our song select overlay (big ACC, 详情, judgement line) off
+void detailsSongSelectHide(bool hide) {
+    Obj* r = (Obj*)g_ui.get();
+    if (alive(r) && activeSelf(gameObject(r)) == hide) setActive(gameObject(r), !hide);
+}
+
 // ======================= install =======================
 bool detailsInstall() {
     D.LOC = findClass("", "LevelOverControl");

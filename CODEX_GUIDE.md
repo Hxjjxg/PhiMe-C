@@ -15,9 +15,9 @@ The user talks in Chinese and tests on an iPad (iOS) mostly; they send `PhiMeMod
 | Android .so | `powershell -ExecutionPolicy Bypass -File mod\build_android.ps1` | `mod\out\android\libPhiMeMod.so` (+ `libmain.so`) |
 | skin pack parser tests | `powershell -ExecutionPolicy Bypass -File mod\tests\build_skinpack_test.ps1` | 112 cases |
 | audio decoder tests | `powershell -ExecutionPolicy Bypass -File mod\tests\build_audiodec_test.ps1` | 64 cases (needs ffmpeg for the MP3 / FLAC fixtures) |
-| install IPA | `mod\ios\package_ipa.ps1 -Ipa games.Pigeon.Phigros-4.0.1.2.ipa` | `mod\out\ios\Phigros-PhiMeMod.ipa` |
-| install APK | `mod\android\repack.ps1 -Apk com.PigeonGames.Phigros.apk` | `mod\out\android\Phigros-PhiMeMod.apk` |
-| release (both fonts) | `powershell -ExecutionPolicy Bypass -File mod\release_pack.ps1` | `PhiMe-v<ver>\share-SourceSerif4\` + `private-<font>\` (ipa, apk, dylib, so) |
+| install IPA | `mod\ios\package_ipa.ps1 -Ipa game\games.Pigeon.Phigros-4.0.1.2.ipa` | `mod\out\ios\Phigros-PhiMeMod.ipa` |
+| install APK | `mod\android\repack.ps1 -Apk game\com.PigeonGames.Phigros.apk` | `mod\out\android\Phigros-PhiMeMod.apk` |
+| release (both fonts) | `powershell -ExecutionPolicy Bypass -File mod\release_pack.ps1` | `releases\PhiMe-v<ver>\share-SourceSerif4\` + `private-<font>\` (ipa, apk, dylib, so) |
 
 - `-Serif Local|Source` (all build / package scripts): the Latin UI font. `Local` (default) = the font named in
   `mod/assets/fonts/serif.local.txt` (three lines: Regular file, Bold file, display name; gitignored, like the fonts),
@@ -100,7 +100,7 @@ The user talks in Chinese and tests on an iPad (iOS) mostly; they send `PhiMeMod
 | unitylog.cpp | Unity's own log / exceptions into our log | hooks DebugLogHandler icalls (the log events are stripped) |
 | filepicker.cpp | system file picker (skin import), open the mod folder | |
 | hitsound.cpp | 正解音 (on-time hit sounds) | PlayHitFx delegate patched; plays from `chartNoteSortByTime` |
-| skip.cpp | SKIP intro / ending | music resync after jumps |
+| skip.cpp | SKIP intro / ending | music resync after jumps; intro target uses line move/rotate events (notes really on screen, 0.3 s gaps skipped) |
 | skinpack.cpp/.h | Phira pack parser (zip+inflate+yml+checks) | pure, tested |
 | audiodec.cpp/.h | Ogg Vorbis / WAV / FLAC / MP3 → PCM16 (by content, max 20 s) | stb_vorbis + dr_flac + dr_mp3, tested |
 | skin.cpp | Phira skins: notes, hit fx, colours, library, settings preview | see "Skin" below |
@@ -150,7 +150,7 @@ class names followed by their members. PowerShell:
 ```powershell
 # once: take global-metadata.dat out of the APK (repo root)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$z=[IO.Compression.ZipFile]::OpenRead((Resolve-Path com.PigeonGames.Phigros.apk))
+$z=[IO.Compression.ZipFile]::OpenRead((Resolve-Path game\com.PigeonGames.Phigros.apk))
 $e=$z.Entries|?{$_.FullName -like '*global-metadata.dat'}|select -First 1
 [IO.Compression.ZipFileExtensions]::ExtractToFile($e,"$env:TEMP\claude_meta.dat",$true); $z.Dispose()
 # then: the names around a class
@@ -174,6 +174,35 @@ Pack = Phira zip, kept in `<mod folder>/skins/<id>.zip` + `index.txt`. Note spri
 fields so the game assigns ours. Hold body = the atlas middle box-resampled. Hit fx = the game's effect renderer
 showing our frames each frame; sparks tinted (skin colour ÷ gold) via `critTintRenderer`. Judge line AP/FC colours
 via critical.cpp `paintLines`.
+
+## Hand-drawn renderer state (1.5.26 / 1.6.28)
+
+The original Android arm64 functions were inspected, including NUM.Update (0x1d86910),
+HoldControl.NoteMove (0x1d85a38), HoldControl.Judge (0x1d86274), JudgeLineControl.UpdateInfo,
+and PreviewBlockControl's transform/animation methods. Evidence and regression fixtures are in
+`builds/v1.5.26/verification` at the project root.
+
+- NUM.Update controls all four note types with `isVisible` (0x48), moving hidden controllers in Z;
+  Renderer.enabled alone does not mean the note should be drawn. The NUM list order is click, drag, hold, flick.
+- Hold has body/head/end renderers (0xa0/0x98/0xa8). Read their actual Sprite.bounds through TransformPoint;
+  do not infer the body's direction or length from the head or its distance from the judge line.
+  `_holdHeadIsDestroyed` (0xb0) means the head has been moved away after head time. `missed` (0x8d)
+  sets body and tail alpha to .45 (checked in the disassembly, 0x1d86158); `judged` (0x8e) alone does not mean a successful Hold. No held glow when missed.
+- Never hide sprites by changing their colour alpha: it cannot distinguish a game's zero-alpha event
+  from our hiding. When forceRenderingOff is stripped, snapshot enabled after native updates, disable
+  only for rendering, restore in `sketchBeforeNotes` before NUM.Update. Repeated Canvas callbacks must
+  read the saved enabled flag. Stopping between updates must not overwrite an unmodified native flag.
+- A finite zero-area noise quad is a real animation state, not a failed geometry read. Record it in
+  history and clear current coverage; keep previous geometry only when the renderer is unavailable.
+- Shader pass 22 now uses source-over: the pen RT stores associated RGB. Pass 19 must filter that RGB
+  directly (no second premultiply); pass 20 unpremultiplies once for pass 18 / noise compositing.
+- The shader source shipped with the mod is `assets/sketch/SketchNoise.shader`. Build its bundles with
+  `powershell -ExecutionPolicy Bypass -File build_sketch.ps1`: this stages the shared root shader project
+  into this checkout's out directory and overrides its shader, leaving the original project read-only.
+  Rebuilding the shared project directly uses its older shader and reintroduces overlap erasure.
+- `python tests/sketch_state_test.py` compiles the production restore/hide, Hold clipping and area-history
+  functions against a tiny engine/pen fixture. No Unity runtime is needed for this state regression;
+  shader/render checks and actual gameplay still require Unity / device validation.
 
 ## Working rules for agents
 

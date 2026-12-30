@@ -2,14 +2,14 @@
 #include "unity.h"
 #include "perf.h"
 
-#define PM_VERSION "1.5.2"
-#define PM_VERSION_NUM 10502 // major * 10000 + minor * 100 + patch (PhiMe_Claim)
+#define PM_VERSION "1.5.37"
+#define PM_VERSION_NUM 10537 // major * 10000 + minor * 100 + patch (PhiMe_Claim)
 
 struct ModConfig {
     bool loaded = false;
     bool autoplay = false;   // judge every note as Perfect (results are shown but never saved)
     bool practice = false;   // practice mode (toggle beside the mirror switch in song select)
-    int practiceSpeed = 100; // percent, step 5
+    int practiceSpeed = 100; // percent, step 1
     bool practiceLoop = false;
     bool practiceKeepPitch = true;
     int practiceFlow = 100;  // practice note flow speed, percent of the chart's (50..2000, log slider in practice_ui)
@@ -23,6 +23,7 @@ struct ModConfig {
     bool hideScore = false; // hide the score + combo corner (combo number, COMBO label, score, our accuracy / counts)
     bool offsetBar = false;        // timing bar with a pointer under the combo (hud.cpp)
     int offsetSize = 100;          // its size, 50..200 %
+    bool offsetTrail = true;       // 视觉暂留: each hit leaves a small fading tick on the bar
     bool earlyLate = false;        // EARLY / LATE under the combo for Good / Bad
     bool earlyLatePerfect = false; // ... and for plain Perfects (outside the Critical window)
     bool fastLoad = true;   // shorter song loading screen (loading.cpp)
@@ -34,9 +35,18 @@ struct ModConfig {
     bool skin = false;          // Phira-format skin (skin.cpp); forces critical off
     int skinId = 0;             // which pack of the library (skins/<id>.zip)
     int volTap = 100, volDrag = 100, volFlick = 100;
+    bool sketchNoise = false;   // experimental hand-drawn noise (sketch.cpp)
     bool maskOn = false;        // 上隐条 (mask.cpp)
     int maskPct = 25;           // its height, 0..50 % of the screen from the top  // hit sound volume per note colour, 0..200 % (skinsound.cpp)
+    int retryMode = 0;          // 自动重开 (retry.cpp): RETRY_OFF / FC / AP / ACC / PUSH / HP
+    int retryAcc = 9900;        // the ACC limit, hundredths of a percent
+    int retryHp = 100;          // 血量模式: the starting HP, 1..999
+    int retryHpRule = 0;        // HP_STRICT / HP_NORMAL / HP_COMBO
 };
+enum { RETRY_OFF, RETRY_FC, RETRY_AP, RETRY_ACC, RETRY_PUSH, RETRY_HP };
+// 血量模式 rules: 完美 (Critical 0, small P -1, Good -5, Bad / Miss -10), 一般 (Perfect 0, Good -3, Bad / Miss -5),
+// 连击 (Bad / Miss -5 only)
+enum { HP_STRICT, HP_NORMAL, HP_COMBO };
 
 extern ModConfig g_cfg;
 void configLoad();  // main thread
@@ -129,9 +139,33 @@ bool resAccInstall();
 // 正解音 (hitsound.cpp): the game's hit sounds muted, each note's sound played at its exact time
 bool hitsoundInstall();
 void hitsoundLevelStart(Obj* progressControl);  // ProgressControl.Start, after the original
+// 回放 (replay.cpp): the last full play judged again note by note, with a seek bar, speed and pause
+bool replayInstall();
+bool replayLevelBegin();                       // ProgressControl.Start, first thing: is this level a replay?
+bool replayLevelActive();                      // the current level is a replay
+void replayLevelStart(Obj* progressControl);   // ProgressControl.Start, after the original (before practice)
+bool replayBeforeNotes(Obj* num, bool resumeReplay);  // NoteUpdateManager.Update before the original: true = judged by the replay
+void replayAfterNotes(Obj* num);               // ... and after it
+void replayHit(Obj* control, float offset);    // from hudOffsetHit: a tap / hold head judged (offset = note time - now)
+void replayResultStart(Obj* levelOverControl); // result screen: keep the play, show the 回放 button
+void replaySongSelect();                       // song select opened
+void critSetCount(int crit, int perfect);      // critical.cpp: Criticals after a replay seek
+// 假键 (fake.cpp): notes on the chart's fake lines (custom charts: customFakeFirstLine, weak) are drawn, never judged
+bool fakeInstall();
+void fakeBeforeNotes(Obj* num);                // NoteUpdateManager.Update before the original (first thing)
+void fakeAfterNotes(Obj* num);                 // ... and right after it
+bool noteIsFake(Obj* chartNote);
+int fakeNoteCount();                           // fakes at the end of chartNoteSortByTime (set up at the first update)
+int customFakeFirstLine();                     // the level's first fake line, -1 = none (custom.cpp in private builds)
+// 延迟分析 (latency.cpp): hit offsets of the last 20 plays -> an audio latency suggestion
+void latencyLevelStart(Obj* progressControl);   // ProgressControl.Start, after the original (not the game's course mode)
+void latencyHit(Obj* note, float offset);       // from hudOffsetHit: offset = note time - now (s), + = early
+const char* latencySummary();                   // one line for the panel row
+void latencyOpen();                             // the analysis card
 // skin.cpp: Phira-format skins (note sprites + hit effects)
 bool skinInstall();
 void skinLevelStart(Obj* progressControl);  // ProgressControl.Start, after the original
+Obj* skinOriginalSprite(Obj* sprite);
 bool skinActive();                          // on and a pack is loaded
 // the panel's 皮肤 page: the library, the pack in use (0 = the game's own), switching / deleting
 int skinLibCount();
@@ -146,20 +180,32 @@ void skinRefreshNotes();
 void skinSettingStart(Obj* setting);   // the settings' delay preview (Setting.Start)
 struct SkinPack;
 void skinSoundsLoad(const SkinPack& p);  // skinsound.cpp: decode a pack's hit sounds (kept as PCM)
-void skinSoundsApply(bool on);          // level start: SEPlayer's tap / drag / flick sounds -> the skin's (or back)
+void skinSoundsApply(bool on, bool sketch = false);          // level start: SEPlayer's tap / drag / flick sounds -> the skin's (or back)
 bool skinLineColors(Color out[2]);
 bool skinJudgeHex(char perf[8], char good[8]);  // skin on: its Perfect / Good colours as RRGGBB      // skin on: its AP (colorPerfect) / FC (colorGood) judge line colours
 void critTintRenderer(Obj* renderer, Color k);  // critical.cpp: a tinted copy of its material (cached)                    // practice.cpp after it recreated notes
-const char* modFolderPath();                // savedata.cpp: the PhiMeMod folder (absolute)
+const char* modFolderPath();
+// 一键更新 (update.cpp, Android): pick a new libPhiMeMod .so, it is checked and saved as <mod folder>/libPhiMeMod.so
+bool updateAvailable();
+void updatePick();                // savedata.cpp: the PhiMeMod folder (absolute)
 void panelRefresh();                        // panel.cpp: rebuild the open page (values changed elsewhere)
-// challenge.cpp: the game's own course mode, one mirror switch per song
+// challenge.cpp: the game's own course mode is kept clean (no mod buttons, no mod level features)
 bool challengeInstall();
 void challengeSongSelectStart(Obj* songSelector);
 void challengeSongSelectFrame();  // per frame
 bool challengeUiActive();        // song select shows the 1st / 2nd / 3rd bar
 bool challengeRunning();         // a level of the game's own course mode is being entered / played
-void challengeBeforeLevel(const char* when);  // Loading.Start / ProgressControl.Start
-bool maskInstall();                      // mask.cpp: 上隐条, a black band over the top of the chart
+bool courseClean();              // the game's own course mode: every mod hook passes straight through
+void detailsSongSelectHide(bool hide);  // details.cpp: our song select overlay off / back
+void courseCleanLevel(bool on);  // ProgressControl.Start: this level is (not) the game's course mode
+bool maskInstall();
+// 自动重开 (retry.cpp): FC / AP / ACC limit / 推分, checked when the judgement counts change
+bool retryInstall();
+void retryLevelStart();        // ProgressControl.Start, normal levels
+void retryScore(Obj* scoreControl);  // ScoreControl.Update, after the game's own
+void retryOpenPage();          // the settings card
+bool retryPageOpen();
+const char* retryModeName(int mode);                      // mask.cpp: 上隐条, a black band over the top of the chart
 void maskLevelStart(Obj* progressControl);
 bool maskPreviewPending();  // armed: the next level is the adjusting preview
 bool maskPreviewActive();   // this level is it
@@ -177,12 +223,19 @@ bool resAccOldBest(float* acc);           // this result's record accuracy from 
 void prefSetIntRaw(const char* key, int v);  // result.cpp: past the autoplay save sandbox
 void forEachChart(void (*cb)(const char* id, const char* level, void* user), void* user);  // every song, every level
 enum { SAVE_OPEN_FOLDER, SAVE_SKIN_IMPORT, SAVE_MASK_PREVIEW, SAVE_LICENSE, SAVE_B30, SAVE_TUTORIAL, SAVE_LOGIN,
-       SAVE_FORGET_LOGIN, SAVE_LOG_CHECK };
+       SAVE_FORGET_LOGIN, SAVE_LOG_CHECK, SAVE_RETRY, SAVE_UPDATE, SAVE_LATENCY };
 const char* logLeastPath();  // main.cpp: this launch's log ("" if none)
 const char* logFullPath();   // iOS: every launch's log; Android: the launch before this one
 void logCheckOpen();         // logcheck.cpp: 分析日志 (a summary of what the log says, and export)
 bool b30Install();  // b30.cpp: the in-game score checker (Best 27 + Phi 3, 推分)
 void b30Open();
+const uint8_t* sketchBundle(size_t* n);
+void sketchHit(Obj* note, float offset);  // tap / hold head timing, independent of HUD options
+void sketchOnClone(Obj* src, Obj* clone);  // hide native hit renderers, including delayed particles
+void sketchLevelStart(Obj* progressControl);  // clock notification; Unity work waits for the frame callback
+bool sketchInstall();    // sketch.cpp: experimental hand-drawn noise
+void sketchAfterNotes(Obj* manager);
+void sketchBeforeNotes();  // restore sprite visibility before the game updates its note/line state
 bool unityLogInstall();  // unitylog.cpp: Unity's own errors / exceptions into PhiMeMod.log
 bool openFolder(const char* path);  // filepicker.cpp: the Files app (iOS) / a file manager (Android) at this folder
 void saveAction(int action);       // the settings panel's buttons
@@ -222,7 +275,7 @@ const char* accountNick();      // the TapTap nickname after a PhiMe login in th
 void tutorialOpen();     // savedata.cpp: the first-run guide again (关于 → 新手引导)
 const char* loginHelpText();  // savedata.cpp: how this install logs in, and why (guide page 5, the 账号 tab)
 // the system file picker (filepicker.cpp): iOS UIDocumentPicker / Android Storage Access Framework
-enum { PICK_ZIP, PICK_JSON, PICK_TEXT };
+enum { PICK_ZIP, PICK_JSON, PICK_TEXT, PICK_ANY };  // PICK_ANY: any file (.pez has no system type)
 // status 1 = done (open: `path` is a readable copy of the chosen file), 0 = cancelled, -1 = failed (`name` = why);
 // `name` = the chosen file's name. Runs on the main thread, from pickerPoll().
 typedef void (*PickDone)(int status, const char* path, const char* name);

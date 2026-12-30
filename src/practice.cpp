@@ -117,6 +117,7 @@ struct FlowLists {
 };
 static FlowLists* g_fl = nullptr;
 static int g_flN = 0;
+static int g_flowLogs = 0;  // per level
 static void flowForget() {
     for (int i = 0; i < g_flN; i++) g_fl[i].ev.clear(), g_fl[i].above.clear(), g_fl[i].below.clear();
     free(g_fl);
@@ -181,8 +182,7 @@ static void scaleChart(float f) {
             }
         }
     }
-    static int logged = 0;
-    if (logged++ < 6) LOG("practice: chart flow x%.3f: %d lines, %d speed events, %d notes (%d holds)", f, g_flN, evs, notes, holds);
+    if (g_flowLogs++ < 8) LOG("practice: chart flow x%.3f: %d lines, %d speed events, %d notes (%d holds)", f, g_flN, evs, notes, holds);
 }
 static bool flowReady() { return g_jlSpeedEv >= 0 && g_noteFloor >= 0 && g_noteSpeed >= 0 && g_noteType >= 0 && g_evFloor >= 0; }
 // back to the chart's own flow, even when the level is gone (never leave the chart scaled)
@@ -205,8 +205,27 @@ static void applyFlow(bool running) {
         g_flowJc.set(jc);
     }
     float k = running && !maskPreviewActive() ? g_prac.flow : 1.f;
-    if (k == g_flowApplied) return;
-    if (!g_flN) flowRemember(jc);
+    if (k == g_flowApplied) {
+        if (g_flowLogs < 8 && running && k != 1)
+            LOG("practice: flow x%.2f already applied (%d lines remembered)", k, g_flN), g_flowLogs++;
+        return;
+    }
+    if (!g_flN) {
+        flowRemember(jc);
+        // 1.5.33: a start right after the level opened found the lines still empty (the game fills them a moment
+        // later): nothing was scaled, but the flow counted as applied, so it never came
+        int notes = 0;
+        for (int l = 0; l < g_flN; l++)
+            for (int side = 0; side < 2; side++) {
+                Obj** ns = nullptr;
+                notes += listView((Obj*)(side ? g_fl[l].below : g_fl[l].above).get(), &ns);
+            }
+        if (!notes) {
+            LOG("practice: chart flow x%.2f waits: the lines have no notes yet", k);
+            flowForget();
+            return;
+        }
+    }
     scaleChart(k / g_flowApplied);
     g_flowApplied = k;
     // the lines rescan their speed events from the start (they only look forward)
@@ -215,6 +234,26 @@ static void applyFlow(bool running) {
     for (int l = 0; l < nl; l++)
         if (alive(lines[l])) fld<int>(lines[l], P.jlSpeedIdx) = 0;
 }
+
+// the game has put the chart into the judge control (it does so a moment after the level opens: a section started
+// before that made no notes, the game then made them all from the start and they were missed at once)
+static bool chartReady() {
+    Obj* pc = (Obj*)g_pc.get();
+    Obj* jc = alive(pc) ? fld<Obj*>(pc, P.pcJc) : nullptr;
+    Obj** s = nullptr;
+    if (!alive(jc) || listView(fld<Obj*>(jc, P.jcSorted), &s) <= 0) return false;
+    // ... and the lines hold their notes (what a section is made from)
+    Obj** lines = nullptr;
+    int nl = listView(fld<Obj*>(jc, P.jcLines), &lines);
+    for (int l = 0; l < nl; l++) {
+        if (!alive(lines[l])) continue;
+        Obj** ns = nullptr;
+        if (listView(fld<Obj*>(lines[l], P.jlAbove), &ns) > 0 || listView(fld<Obj*>(lines[l], P.jlBelow), &ns) > 0)
+            return true;
+    }
+    return false;
+}
+static bool g_startPending = false;  // 开始练习 was tapped before the chart was ready
 
 static void applySpeed(bool running) {
     Obj* src = musicSource();
@@ -274,6 +313,74 @@ static void flushLate() {
     g_lateN = 0;
 }
 
+// ---- notes judged after the section but already on screen during it (charts park "show" notes far ahead) ----
+// A note sits (its floorPosition - its line's floor) x speed x 0.6 screen heights from the line (holds: speed 1).
+// The line's floor over the section comes from its speed events. Their start times are seconds or chart units
+// depending on the chart, so each line is checked against its own notes (a note's floorPosition is the line's floor
+// at the note's time); lines where neither fits fall back to "judged within 5 s after the section".
+static int g_evStart = -1, g_noteChart = -1;
+static const float kSeenFar = 2.2f;  // screen heights: a line at one edge, the note at the far corner
+static int evView(Obj* evs, char** base) {
+    if (!evs) return 0;
+    const char* cn = il2cpp_class_get_name(il2cpp_object_get_class(evs));
+    size_t cl = strlen(cn);
+    Il2CppArray* items;
+    int n;
+    if (cl > 2 && cn[cl - 2] == '[' && cn[cl - 1] == ']') {
+        items = (Il2CppArray*)evs;
+        n = (int)items->max_length;
+    } else {
+        if (P.listItems < 0) return 0;
+        items = fld<Il2CppArray*>(evs, P.listItems);
+        n = fld<int>(evs, P.listSize);
+        if (!items || n <= 0 || (uintptr_t)n > items->max_length) return 0;
+    }
+    *base = (char*)arrayData(items);
+    return n;
+}
+static char* evAt(char* base, int i) {
+    return g_evValueType ? base + (size_t)i * g_evStride - g_evAdj : ((char**)base)[i];
+}
+static float floorAt(char* base, int n, float t, float unit) {
+    int lo = 0, hi = n - 1, k = 0;
+    while (lo <= hi) {  // the last event starting at or before t
+        int mid = (lo + hi) / 2;
+        char* e = evAt(base, mid);
+        if (e && fld<float>(e, g_evStart) * unit <= t) k = mid, lo = mid + 1;
+        else hi = mid - 1;
+    }
+    char* e = evAt(base, k);
+    if (!e) return 0;
+    return fld<float>(e, g_evFloor) + (t - fld<float>(e, g_evStart) * unit) * fld<float>(e, g_evValue);
+}
+// the unit of this line's event times (1 = seconds, else seconds per chart unit), 0 = could not tell
+static float lineUnit(Obj* jl, char* base, int n) {
+    if (g_noteChart < 0) return 1;
+    float T = 0, errS = 0, errC = 0;
+    int k = 0;
+    for (int side = 0; side < 2 && k < 8; side++) {
+        Obj** ns = nullptr;
+        int nn = listView(fld<Obj*>(jl, side ? P.jlBelow : P.jlAbove), &ns);
+        for (int i = 0; i < nn && k < 8; i += (nn > 8 ? nn / 8 : 1)) {
+            Obj* note = ns[i];
+            if (!note) continue;
+            float rt = fld<float>(note, P.noteTime), fp = fld<float>(note, g_noteFloor);
+            int ct = fld<int>(note, g_noteChart);
+            if (ct <= 0 || rt <= 0) continue;
+            if (!T) T = rt / ct;
+            float sc = fp < 0 ? -fp : fp;
+            float a = floorAt(base, n, rt, 1) - fp, b = floorAt(base, n, rt, T) - fp;
+            errS += (a < 0 ? -a : a) / (sc + 1);
+            errC += (b < 0 ? -b : b) / (sc + 1);
+            k++;
+        }
+    }
+    if (!k) return 0;
+    if (errS / k < 0.02f && errS <= errC) return 1;
+    if (T > 0 && errC / k < 0.02f) return T;
+    return 0;
+}
+
 // Recreate the chart at chart time `t`: notes with time in [from, to] get fresh objects.
 static void reseed(float t, float from, float to, bool late = false) {
     Obj* pc = (Obj*)g_pc.get();
@@ -305,7 +412,10 @@ static void reseed(float t, float from, float to, bool late = false) {
     // 2. per judge line: rewind event indices, recreate the section's notes
     Obj** lines = nullptr;
     int nl = listView(fld<Obj*>(jc, P.jcLines), &lines);
-    int created = 0;
+    int created = 0, ahead = 0, aheadFallback = 0;
+    // notes after the section are looked at only for a real section (not the whole song)
+    bool lookAhead = to < g_prac.songLen - 0.01f && g_evStart >= 0 && g_evFloor >= 0 && g_noteFloor >= 0;
+    float span0 = t < from ? t : from;
     for (int l = 0; l < nl; l++) {
         Obj* jl = lines[l];
         if (!alive(jl)) continue;
@@ -313,6 +423,24 @@ static void reseed(float t, float from, float to, bool late = false) {
         fld<int>(jl, P.jlDisIdx) = 0;
         fld<int>(jl, P.jlMoveIdx) = 0;
         fld<int>(jl, P.jlRotIdx) = 0;
+        // the line's floor over [span0, to]: its lowest and highest
+        float fmin = 0, fmax = 0, unit = 0;
+        if (lookAhead) {
+            char* base = nullptr;
+            int ne = evView(fld<Obj*>(jl, g_jlSpeedEv), &base);
+            unit = ne > 0 ? lineUnit(jl, base, ne) : 0;
+            if (unit > 0) {
+                fmin = 1e30f, fmax = -1e30f;
+                float step = (to - span0) / 400 > 0.05f ? (to - span0) / 400 : 0.05f;
+                for (float s = span0;; s += step) {
+                    if (s > to) s = to;
+                    float f = floorAt(base, ne, s, unit);
+                    if (f < fmin) fmin = f;
+                    if (f > fmax) fmax = f;
+                    if (s >= to) break;
+                }
+            }
+        }
         for (int side = 0; side < 2; side++) {
             bool above = side == 0;
             Obj** notes = nullptr;
@@ -321,7 +449,26 @@ static void reseed(float t, float from, float to, bool late = false) {
                 Obj* note = notes[i];
                 if (!note) continue;
                 float rt = fld<float>(note, P.noteTime);
-                if (rt < from || rt > to) continue;
+                if (rt < from) continue;
+                if (rt > to) {
+                    if (!lookAhead) continue;
+                    bool seen;
+                    if (unit > 0) {
+                        float sp = fld<int>(note, g_noteType) == 3 ? 1.f : fld<float>(note, g_noteSpeed);
+                        float fp = fld<float>(note, g_noteFloor);
+                        float d0 = (fp - fmax) * sp * 0.6f, d1 = (fp - fmin) * sp * 0.6f;
+                        if (d0 > d1) {
+                            float x = d0;
+                            d0 = d1, d1 = x;
+                        }
+                        seen = d0 <= kSeenFar && d1 >= -0.05f;
+                        if (seen) ahead++;
+                    } else {
+                        seen = rt <= to + 5.f;
+                        if (seen) aheadFallback++;
+                    }
+                    if (!seen) continue;
+                }
                 fld<bool>(note, P.noteJudged) = false;
                 fld<bool>(note, P.noteFlick) = false;
                 int idx = i;
@@ -350,7 +497,9 @@ static void reseed(float t, float from, float to, bool late = false) {
     skinRefreshNotes();  // the new note objects start with the game's sprites
     // a drag in the editor reseeds every frame (1.3.2 logged each: 100+ lines per drag); every 20th preview is enough
     static int previews = 0;
-    if (!late || previews++ % 20 == 0) LOG("practice: %s %.2f, %d notes", late ? "preview" : "seek", t, created);
+    if (!late || previews++ % 20 == 0)
+        LOG("practice: %s %.2f, %d notes (%d judged after the section but on screen in it, %d by the 5 s rule)",
+            late ? "preview" : "seek", t, created, ahead, aheadFallback);
 }
 
 void practiceAudioJump(float clip) {
@@ -422,7 +571,7 @@ static MoveNextFn orig_LevelOverNext;
 static bool g_overBlocked = false;
 static int g_liOver = -1, g_pcLevelInfo = -1;
 static bool hk_LevelOverNext(Obj* self, const MethodInfo* m) {
-    if (g_prac.st != PR_OFF && alive((Obj*)g_pc.get())) {
+    if (!courseClean() && g_prac.st != PR_OFF && alive((Obj*)g_pc.get())) {
         static int logged = 0;
         if (logged++ < 3) LOG("practice: the game tried to end the level (chart time %.2f), result screen blocked",
                                 fld<float>((Obj*)g_pc.get(), P.pcNow));
@@ -459,6 +608,12 @@ static void startRun() {
 void practiceStart() {
     Obj* pc = (Obj*)g_pc.get();
     if (!alive(pc)) return;
+    if (!chartReady()) {  // runs from practiceFrame as soon as it is
+        if (!g_startPending) LOG("practice: start waits for the chart to load");
+        g_startPending = true;
+        return;
+    }
+    g_startPending = false;
     resumeAbort();
     editorClose();
     // the level was paused before the game's first countdown: that one-off "first launch" lead-in must not
@@ -473,8 +628,8 @@ void practiceStart() {
     // Play(true) arms the game's resume countdown (3 s, then 1 s of audio scheduling). Skip the countdown:
     // with _startTime = now + 1 the game schedules the music right away, 1 s ahead, like it always does.
     fld<float>(pc, P.pcStartTime) = timeSinceLevelLoad() + 1.0f;
-    LOG("practice: run %.2f-%.2f x%.2f loop=%d keepPitch=%d", g_prac.a, g_prac.b, g_prac.speed, g_prac.loop,
-        g_prac.keepPitch);
+    LOG("practice: run %.2f-%.2f x%.2f flow x%.2f (applied x%.2f) loop=%d keepPitch=%d", g_prac.a, g_prac.b, g_prac.speed,
+        g_prac.flow, g_flowApplied, g_prac.loop, g_prac.keepPitch);
 }
 
 // Leaving the editor without practising: the whole chart goes back to the beginning (fresh notes, score
@@ -536,6 +691,61 @@ void practicePauseToLeave() {
     g_prac.st = PR_IDLE;
     hidePauseMenu(false);
     playGame(pc, false);
+}
+
+// ---------------- replay levels (replay.cpp drives these) ----------------
+// The chart from t to the end: notes before t are not made again (the replay sets the score they left), the music and
+// the chart clock at t, the run's speed on. Works paused (the chart is shown at t) or playing.
+void practiceReplaySeek(float t) {
+    Obj* pc = (Obj*)g_pc.get();
+    if (!alive(pc) || !g_prac.replay || g_prac.songLen < 1) return;
+    if (t < 0) t = 0;
+    if (t > g_prac.songLen - 0.3f) t = g_prac.songLen - 0.3f;
+    resumeAbort();
+    clearLevelOver();
+    g_lastPreview = -1;
+    reseed(t, t, g_prac.songLen + 10);
+    resetScore();
+    seekAudio(t);
+    g_prac.a = t;
+    g_prac.b = g_prac.songLen;
+    g_prac.st = PR_RUN;
+    applySpeed(true);
+}
+
+void practiceReplaySpeed(float s) {
+    if (!g_prac.replay) return;
+    g_prac.speed = s;
+    if (g_prac.st != PR_RUN) {  // still the game's own run from the start: same thing as a run over the whole song
+        g_prac.a = 0;
+        g_prac.b = g_prac.songLen;
+        g_prac.st = PR_RUN;
+    }
+    applySpeed(true);
+}
+
+// Pause / go on like a video player: the game's pause, its menu kept hidden; going on skips the countdown (resume.cpp
+// resumes practice levels at once).
+void practiceReplayPlay(bool play) {
+    Obj* pc = (Obj*)g_pc.get();
+    if (!alive(pc) || !g_prac.replay) return;
+    bool playing = fld<bool>(pc, P.pcPlaying);
+    if (!play) {
+        if (playing) playGame(pc, false);
+        hidePauseMenu(true);
+        return;
+    }
+    if (playing) {
+        hidePauseMenu(true);
+        return;
+    }
+    if (P.pcFirst >= 0) fld<bool>(pc, P.pcFirst) = false;
+    if (P.pcFirstGuide >= 0) fld<bool>(pc, P.pcFirstGuide) = false;
+    hidePauseMenu(true);
+    Obj* jc = fld<Obj*>(pc, P.pcJc);
+    if (alive(jc)) fld<bool>(jc, P.jcStop) = false;  // (hidePauseMenu stops judging; the replay judges itself)
+    clearLevelOver();
+    playGame(pc, true);
 }
 
 void practiceSaveSettings() {
@@ -671,16 +881,33 @@ static void practiceFrame(void*) {
     if (editorIsOpen()) editorTick(dt);
     entryTick();
 
+    if (g_prac.replay) {  // a replay level: no editor, the end of the song just pauses (replay.cpp)
+        if (g_prac.songLen < 1) refreshSong();
+        bool playing = fld<bool>(pc, P.pcPlaying);
+        float now = fld<float>(pc, P.pcNow);
+        if (now > g_blocksSeen) g_blocksSeen = now;
+        bool end = g_overBlocked || (playing && g_prac.songLen >= 1 && !resumeActive() &&
+                                     now >= (g_prac.st == PR_RUN ? g_prac.b : g_prac.songLen - 0.15f));
+        g_overBlocked = false;
+        if (end) replayReachedEnd();
+        return;
+    }
     if (g_overBlocked) {  // the game wanted the result screen: back to the section editor instead
         g_overBlocked = false;
         if (g_prac.st != PR_EDIT) openEditor();
         return;
     }
+    if (g_startPending && chartReady()) {
+        LOG("practice: chart loaded, the waiting start goes");
+        practiceStart();
+        return;
+    }
     bool playing = fld<bool>(pc, P.pcPlaying);
     float nowT = fld<float>(pc, P.pcNow);
     if (nowT > g_blocksSeen) g_blocksSeen = nowT;
-    // practice levels open straight into the section editor (as soon as the song's length is known)
-    if (!g_autoOpened && g_prac.st == PR_IDLE && playing) {
+    // practice levels open straight into the section editor (as soon as the song's length is known and the game
+    // has loaded the chart)
+    if (!g_autoOpened && g_prac.st == PR_IDLE && playing && chartReady()) {
         refreshSong();
         if (g_prac.songLen >= 1) {
             g_autoOpened = true;
@@ -725,11 +952,12 @@ void practiceTickFromUpdate() { practiceFrame(nullptr); }
 // Combo display: ScoreControl.Update writes "COMBO" + the number when combo >= 3 and empty strings below
 // that. In a practice level we overwrite both right after it: "PRACTICE" and the combo, always shown.
 static VoidFn orig_SC_Update;
-static Handle g_practiceStr, g_comboStr;
+static Handle g_practiceStr, g_replayStr, g_comboStr;
 static int g_comboShown = -1;
 static Handle g_courseStr;
 static void hk_SC_Update(Obj* self, const MethodInfo* m) {
     orig_SC_Update(self, m);
+    if (courseClean()) return;
     if (g_prac.st == PR_OFF) {
         // course mode: the label under the combo says COURSE (only while the game shows one, combo >= 3)
         if (!courseLevelActive() || autoplayLevelActive()) return;
@@ -741,6 +969,7 @@ static void hk_SC_Update(Obj* self, const MethodInfo* m) {
         return;
     }
     if (!g_practiceStr.h) g_practiceStr.set(str("PRACTICE"));
+    if (!g_replayStr.h) g_replayStr.set(str("REPLAY"));
     int c = fld<int>(self, P.scoreCombo);
     if (c != g_comboShown || !g_comboStr.h) {  // new string only when the number changes
         char b[16];
@@ -748,7 +977,7 @@ static void hk_SC_Update(Obj* self, const MethodInfo* m) {
         g_comboStr.set(str(b));
         g_comboShown = c;
     }
-    setTextStr(fld<Obj*>(self, P.scComboLabel), (Il2CppString*)g_practiceStr.get());
+    setTextStr(fld<Obj*>(self, P.scComboLabel), (Il2CppString*)(g_prac.replay ? g_replayStr : g_practiceStr).get());
     setTextStr(fld<Obj*>(self, P.scComboNum), (Il2CppString*)g_comboStr.get());
 }
 
@@ -758,7 +987,7 @@ static void hk_SC_Update(Obj* self, const MethodInfo* m) {
 // so the real playback position (AudioSource.time, which follows pitch) drives the game everywhere.
 static void hk_AAS_Update(Obj* self, const MethodInfo* m) {
     orig_AAS_Update(self, m);
-    if (g_prac.st == PR_OFF || self != g_aas.get()) return;
+    if (courseClean() || g_prac.st == PR_OFF || self != g_aas.get()) return;
     Obj* src = musicSource();
     if (!audioPlaying(src)) return;  // lead-in before the music starts stays the game's own
     float at = audioTime(src);
@@ -778,8 +1007,26 @@ static void hk_Filter(Obj* self, Il2CppArray* data, int channels, const MethodIn
 }
 
 // ---------------- level start ----------------
+// (diagnostics) the retry from the pause menu reloads the Level scene over the same chart objects (GameInformation
+// keeps them): is the chart still scaled from the last run, and is it the same chart?
+static void flowStartDiag(Obj* pc) {
+    if (!g_cfg.practice && g_flowApplied == 1) return;
+    Obj* jc = alive(pc) ? fld<Obj*>(pc, P.pcJc) : nullptr;
+    Obj** lines = nullptr;
+    int nl = jc && P.jcLines >= 0 ? listView(fld<Obj*>(jc, P.jcLines), &lines) : 0;
+    Obj* ev0 = nl > 0 && alive(lines[0]) && g_jlSpeedEv >= 0 ? fld<Obj*>(lines[0], g_jlSpeedEv) : nullptr;
+    bool same = g_flN > 0 && ev0 && ev0 == g_fl[0].ev.get();
+    LOG("practice: level start: chart flow left at x%.2f (%d lines remembered), this level's chart %s (%d lines), "
+        "setting x%.2f, state %d",
+        g_flowApplied, g_flN, !g_flN ? "?" : same ? "is the SAME objects" : "is new", nl, g_cfg.practiceFlow / 100.f,
+        (int)g_prac.st);
+}
+
 void practiceLevelStart(Obj* pc) {
     configLoad();
+    g_flowLogs = 0;
+    g_startPending = false;
+    flowStartDiag(pc);
     flowRestore();
     g_prac.st = PR_OFF;
     g_btn.clear();
@@ -792,8 +1039,9 @@ void practiceLevelStart(Obj* pc) {
     // the last level's length must not open the editor before this song's clip is read (it kept the old timeline
     // and end points); the section itself is kept by refreshSong when the song is the same
     g_prac.songLen = 0;
+    g_prac.replay = replayLevelActive() && !gameChallengeLevel() && !courseClean();
     // (the hide bar preview runs as a practice loop; the game's own course mode never practises)
-    if ((!g_cfg.practice || gameChallengeLevel() || challengeRunning()) && !maskPreviewPending()) return;
+    if ((!g_cfg.practice || gameChallengeLevel() || courseClean()) && !maskPreviewPending() && !g_prac.replay) return;
     Obj* aas = fld<Obj*>(pc, P.pcAas);
     if (!alive(aas)) {
         LOG("practice: music player not found");
@@ -807,6 +1055,19 @@ void practiceLevelStart(Obj* pc) {
     g_prac.keepPitch = g_cfg.practiceKeepPitch;
     pitch::setSpeed(1);
     refreshSong();
+
+    if (g_prac.replay) {  // the game plays the song from the start as usual; seeks / speed come from replay.cpp
+        g_prac.speed = 1;
+        g_prac.flow = 1;
+        g_prac.loop = false;
+        g_prac.a = 0;
+        g_prac.b = g_prac.songLen;
+        g_autoOpened = true;  // never the section editor
+        g_prac.st = PR_IDLE;
+        onEveryFrame(practiceFrame);
+        LOG("practice: replay level, song %.1fs", g_prac.songLen);
+        return;
+    }
 
     // on-screen entry, bottom centre (above the CLAWD PLAYING badge when autoplay is on too)
     Obj* root = overlayCanvas("PhiMePractice", 30500);
@@ -1068,7 +1329,7 @@ static void blockSongSelectInput() {
         g_inputBlocked = false;
         return;
     }
-    bool want = panelIsOpen() || detailsCardOpen() || saveDialogOpen();
+    bool want = panelIsOpen() || detailsCardOpen() || saveDialogOpen() || retryPageOpen();
     if (want == g_inputBlocked) return;
     if (want) {
         if (!fld<bool>(ss, P.ssBlockInput)) {  // already set = the game's glitch is blocking; leave it to the game
@@ -1120,9 +1381,10 @@ static void toggleFrame(void*) {
     blockSongSelectInput();
     dockRetry();
     challengeSongSelectFrame();
+    detailsSongSelectHide(courseClean());  // the game's course mode: none of ours on screen
     if (g_btnRow.h) {  // the game's course mode puts its 1st / 2nd / 3rd bar where the dock is: hide the dock there
         Obj* row = (Obj*)g_btnRow.get();
-        bool hide = challengeUiActive();  // compared with the dock itself: every song select builds a new one
+        bool hide = courseClean();  // compared with the dock itself: every song select builds a new one
         if (alive(row) && activeSelf(gameObject(row)) == hide) setActive(gameObject(row), !hide);
         pinRow();
     }
@@ -1151,6 +1413,7 @@ static void hk_SS_Start(Obj* self, const MethodInfo* m) {
     orig_SS_Start(self, m);
     g_inputBlocked = false;  // a new song select: its flag starts clear
     configLoad();
+    replaySongSelect();  // a replay level's 重开 stays a replay only until song select
     g_ss.set(self);
     courseSongSelect(self);  // course mode on: song select shows the course records
     challengeSongSelectStart(self);  // the game's own course mode: per-song mirror pills
@@ -1304,7 +1567,7 @@ static void hk_SS_Start(Obj* self, const MethodInfo* m) {
     static bool tickRegistered = false;
     if (!tickRegistered) {
         tickRegistered = true;
-        onEveryFrame(toggleFrame);
+        onEveryFrameAlways(toggleFrame, courseClean);  // it watches for the course bar, so it runs in course mode too
     }
     char hn[64] = "?";
     objName(host, hn, sizeof hn);
@@ -1395,10 +1658,12 @@ bool practiceInstall() {
         g_noteFloor = fieldOffset(Note, "floorPosition");
         g_noteSpeed = fieldOffset(Note, "speed");
         g_noteType = fieldOffset(Note, "type");
+        g_noteChart = fieldOffset(Note, "time");
         Il2CppClass* SE = findClass("", "SpeedEvent");
         if (SE) {
             g_evFloor = fieldOffset(SE, "floorPosition");
             g_evValue = fieldOffset(SE, "value");
+            g_evStart = fieldOffset(SE, "startTime");
             g_evValueType = il2cpp_class_is_valuetype(SE);
             g_evAdj = g_evValueType ? (int)sizeof(Il2CppObject) : 0;
             g_evStride = g_evValueType ? il2cpp_class_instance_size(SE) - (int)sizeof(Il2CppObject) : 8;

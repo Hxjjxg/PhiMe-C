@@ -1,4 +1,5 @@
-# Packages one PhiMe version twice, into <repo parent>\PhiMe-v<version>\:
+# Packages one PhiMe version twice, into <PhiMe root>\releases\PhiMe-v<version>\ (the original game packages come
+# from <PhiMe root>\game\):
 #   share-SourceSerif4\   Source Serif 4 (SIL OFL): the one to hand out
 #   private-<font>\       your own font from assets/fonts/serif.local.txt (see serif_font.ps1): keep it to yourself
 #                         unless its license allows sharing (skipped when there is no such font)
@@ -12,13 +13,16 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $modRoot = $PSScriptRoot
+# the PhiMe root: the first folder up from this checkout (mod\ or a worktree under work\) that has game\
 $top = Split-Path $modRoot
-if (-not $Ipa) { $Ipa = Join-Path $top "games.Pigeon.Phigros-4.0.1.2.ipa" }
-if (-not $Apk) { $Apk = Join-Path $top "com.PigeonGames.Phigros.apk" }
+while ($top -and -not (Test-Path (Join-Path $top "game"))) { $top = Split-Path $top -Parent }
+if (-not $top) { throw "the PhiMe root (with game\) was not found above $modRoot" }
+if (-not $Ipa) { $Ipa = Join-Path $top "game\games.Pigeon.Phigros-4.0.1.2.ipa" }
+if (-not $Apk) { $Apk = Join-Path $top "game\com.PigeonGames.Phigros.apk" }
 $modH = [IO.File]::ReadAllText((Join-Path $modRoot "src\mod.h"))
 if ($modH -notmatch '#define PM_VERSION "([^"]+)"') { throw "PM_VERSION not found in mod.h" }
 $ver = $matches[1]
-if (-not $OutDir) { $OutDir = Join-Path $top "PhiMe-v$ver" }
+if (-not $OutDir) { $OutDir = Join-Path $top "releases\PhiMe-v$ver" }
 
 . (Join-Path $modRoot "serif_font.ps1")
 $fontsDir = (Join-Path $modRoot "assets\fonts").Replace('\', '/')

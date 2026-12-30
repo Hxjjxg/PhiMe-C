@@ -367,9 +367,9 @@ void setRadius(Obj* img, float radius) {
 }  // namespace unity
 namespace glyphs {
 bool ready();
-float measure(const char* s, float px, bool bold, float wrap, float* height);
+float measure(const char* s, float px, bool bold, float wrap, float* height, bool marker=false);
 bool render(const char* s, float px, bool bold, float wrap, int align, int pad, unsigned char** rgba, int* w, int* h,
-            float* textW, float* textH);
+            float* textW, float* textH, bool marker=false);
 }  // namespace glyphs
 namespace unity {
 
@@ -377,7 +377,7 @@ struct DText {
     Handle text, raw, tex;
     char* s;
     int size, align, texW, texH;
-    bool bold, wrap;
+    bool bold, wrap, marker;
     float boxW, width;  // width = drawn text width, in the Text's units
 };
 static DText* g_dt = nullptr;
@@ -459,7 +459,7 @@ static void dtRender(DText& e) {
     if (rectOf(rt(t), &cur) && cur.w > 1) e.boxW = cur.w;
     float wrapPx = e.wrap && e.boxW > 0 ? e.boxW * d : 0;
     if (!e.wrap && e.boxW > 0) {  // one line that does not fit its box: smaller, down to 55 %
-        float w = glyphs::measure(e.s, px, e.bold, 0, nullptr);
+        float w = glyphs::measure(e.s, px, e.bold, 0, nullptr, e.marker);
         if (w > e.boxW * d) {
             float k = e.boxW * d / w;
             px *= k < 0.55f ? 0.55f : k;
@@ -470,7 +470,7 @@ static void dtRender(DText& e) {
     unsigned char* rgba;
     int W, H;
     float tw, th;
-    if (!glyphs::render(e.s, px, e.bold, wrapPx, col, pad, &rgba, &W, &H, &tw, &th)) return;
+    if (!glyphs::render(e.s, px, e.bold, wrapPx, col, pad, &rgba, &W, &H, &tw, &th, e.marker)) return;
     e.width = tw / d;
     // the texture: reused while the size stays the same (a readout that changes every frame)
     Obj* tex = (Obj*)e.tex.get();
@@ -708,6 +708,7 @@ float textHeight(const char* s, int size, bool bold, float wrapW) {
 }
 Il2CppString* textStr(Obj* t) { return alive(t) && U.txtGetText ? callm<Il2CppString*>(U.txtGetText, t) : nullptr; }
 Obj* textFont(Obj* t) { return alive(t) && U.txtGetFont ? callm<Obj*>(U.txtGetFont, t) : nullptr; }
+void useSketchFont(Obj* t) { if (DText* e=dtFind(t)) { e->marker=true; dtRender(*e); } }
 void setTextFont(Obj* t, Obj* f) {
     if (!alive(t) || !f) return;
     for (int i = 0; i < g_dtN; i++)  // a game font: back to Unity's own drawing, with the same string
@@ -1699,10 +1700,82 @@ void ensureEventSystem() {
 // One managed delegate fans out to every native per-frame callback.
 static NativeCallback g_frameCbs[32];
 static int g_frameCbCount = 0;
+// the game's course mode: only this one callback runs (it watches song select), the others wait
+static NativeCallback g_frameAlways = nullptr;
+static NativeCallback g_frameCleanup = nullptr;
+static bool (*g_frameCleanCheck)() = nullptr;
 static Handle g_frameDelegate;
 // Watchdog: a plain thread (no Unity, no IL2CPP) that notices when the main thread stops drawing frames, e.g. the
 // game's own blocking WebClient.DownloadFile in the cloud sync, and logs how long it stayed stuck.
 static volatile int g_mainTick = 0;
+#if defined(__APPLE__)
+// iOS: where the stuck main thread is. It is paused for a moment (thread_suspend), its registers read and its frame
+// pointer chain walked with vm_read_overwrite (a bad pointer gives an error, never a crash), then resumed; only then
+// is anything logged (the main thread may hold locks that LOG or dladdr need). All of it looked up with dlsym.
+static unsigned g_mainPort = 0;
+struct PmDlInfo { const char* fname; void* fbase; const char* sname; void* saddr; };
+static struct {
+    bool ok;
+    unsigned* task;
+    int (*suspend)(unsigned), (*resume)(unsigned);
+    int (*getState)(unsigned, int, unsigned*, unsigned*);
+    int (*vmRead)(unsigned, uintptr_t, size_t, uintptr_t, size_t*);
+    int (*dladdr)(const void*, PmDlInfo*);
+} M;
+static void mainThreadMark() {
+    void* (*self)() = (void* (*)())dlsym(PM_RTLD_DEFAULT, "pthread_self");
+    unsigned (*port)(void*) = (unsigned (*)(void*))dlsym(PM_RTLD_DEFAULT, "pthread_mach_thread_np");
+    M.task = (unsigned*)dlsym(PM_RTLD_DEFAULT, "mach_task_self_");
+    M.suspend = (int (*)(unsigned))dlsym(PM_RTLD_DEFAULT, "thread_suspend");
+    M.resume = (int (*)(unsigned))dlsym(PM_RTLD_DEFAULT, "thread_resume");
+    M.getState = (int (*)(unsigned, int, unsigned*, unsigned*))dlsym(PM_RTLD_DEFAULT, "thread_get_state");
+    M.vmRead = (int (*)(unsigned, uintptr_t, size_t, uintptr_t, size_t*))dlsym(PM_RTLD_DEFAULT, "vm_read_overwrite");
+    M.dladdr = (int (*)(const void*, PmDlInfo*))dlsym(PM_RTLD_DEFAULT, "dladdr");
+    if (self && port) g_mainPort = port(self());
+    M.ok = g_mainPort && M.task && M.suspend && M.resume && M.getState && M.vmRead;
+}
+static void mainThreadSample(int stuck) {
+    if (!M.ok) return;
+    const uint64_t mask = 0x7fffffffffull;  // (pointer authentication bits off)
+    uint64_t pcs[26];
+    int n = 0;
+    unsigned st[68], cnt = 68;  // arm_thread_state64_t: x0..x28, fp, lr, sp, pc, cpsr, pad
+    if (M.suspend(g_mainPort) != 0) return;
+    if (M.getState(g_mainPort, 6 /* ARM_THREAD_STATE64 */, st, &cnt) == 0) {
+        uint64_t* r = (uint64_t*)st;
+        uint64_t fp = r[29], sp = r[31];
+        pcs[n++] = r[32] & mask;
+        pcs[n++] = r[30] & mask;
+        for (int i = 0; i < 24 && n < 26 && fp && !(fp & 7) && fp >= sp && fp - sp < (64u << 20); i++) {
+            uint64_t fr[2] = {0, 0};
+            size_t got = 0;
+            if (M.vmRead(*M.task, (uintptr_t)fp, 16, (uintptr_t)fr, &got) != 0 || got != 16) break;
+            if (fr[1]) pcs[n++] = fr[1] & mask;
+            if (fr[0] <= fp) break;
+            fp = fr[0];
+        }
+    }
+    M.resume(g_mainPort);
+    LOG("watchdog: main thread after %d s stuck, %d frames (pc, lr, then the frame chain):", stuck, n);
+    for (int i = 0; i < n; i++) {
+        PmDlInfo d = {nullptr, nullptr, nullptr, nullptr};
+        const char* img = "?";
+        if (M.dladdr && M.dladdr((void*)pcs[i], &d) && d.fname) {
+            img = d.fname;
+            for (const char* q = d.fname; *q; q++)
+                if (*q == '/') img = q + 1;
+        }
+        if (d.sname)
+            LOG("watchdog:   #%d %s+0x%lx  %s+0x%lx", i, img, (unsigned long)(pcs[i] - (uint64_t)d.fbase), d.sname,
+                (unsigned long)(pcs[i] - (uint64_t)d.saddr));
+        else
+            LOG("watchdog:   #%d %s+0x%lx", i, img, (unsigned long)(pcs[i] - (uint64_t)d.fbase));
+    }
+}
+#else
+static void mainThreadMark() {}
+static void mainThreadSample(int) {}
+#endif
 static void* watchdog(void*) {
     int last = g_mainTick, stuck = 0;
     for (;;) {
@@ -1715,21 +1788,41 @@ static void* watchdog(void*) {
         } else if (now > 0) {
             stuck++;
             if (stuck == 3 || stuck == 10 || stuck % 30 == 0) LOG("watchdog: no frame for %d s (main thread blocked, or the app is in the background)", stuck);
+            // two samples: the same place twice = a loop or a wait there (in the background the main thread idles
+            // in the run loop, which these show too)
+            if (stuck == 3 || stuck == 10) mainThreadSample(stuck);
         }
     }
     return nullptr;
 }
 static void frameDispatch(void*) {
+    static int lastFrame = -1;
+    int frame = frameCount();
+    if (U.frameCount && frame == lastFrame) return;
+    lastFrame = frame;
     static bool started = false;
     if (!started) {
         started = true;
+        mainThreadMark();  // (this is the main thread)
         void* th = nullptr;
         if (pthread_create(&th, nullptr, watchdog, nullptr) == 0) pthread_detach(th);
     }
     g_mainTick++;
     perfFrame();  // closes the last frame's numbers
     PerfScope ps(PF_CALLBACKS);
-    for (int i = 0; i < g_frameCbCount; i++) g_frameCbs[i](nullptr);
+    bool clean = g_frameCleanCheck && g_frameCleanCheck();
+    for (int i = 0; i < g_frameCbCount; i++)
+        if (g_frameCbs[i] != g_frameCleanup && (!clean || g_frameCbs[i] == g_frameAlways)) g_frameCbs[i](nullptr);
+    if (g_frameCleanup) g_frameCleanup(nullptr);
+}
+void onEveryFrameCleanup(NativeCallback cb) {
+    g_frameCleanup = cb;
+    onEveryFrame(cb);
+}
+void onEveryFrameAlways(NativeCallback cb, bool (*cleanCheck)()) {
+    g_frameAlways = cb;
+    g_frameCleanCheck = cleanCheck;
+    onEveryFrame(cb);
 }
 void onEveryFrame(NativeCallback cb) {
     // callers register on every level / visit: keep one entry per callback, or it runs N times a frame

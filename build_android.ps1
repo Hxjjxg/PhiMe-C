@@ -21,7 +21,7 @@ $link = @("-shared", "-fuse-ld=lld", "-Wl,-z,max-page-size=16384", "-Wl,--build-
 
 # ---- link-time stubs for system libraries ----
 $stubs = @{
-  "libc.so"   = "open read pread lseek write close mkdir rename unlink stat time snprintf vsnprintf strlen strcmp memcmp memcpy memmove memset calloc malloc realloc free qsort getenv usleep pthread_create pthread_detach"
+  "libc.so"   = "open read pread lseek write close mkdir rename unlink _exit stat time snprintf vsnprintf strlen strcmp memcmp memcpy memmove memset calloc malloc realloc free qsort getenv usleep pthread_create pthread_detach"
   "libm.so"   = "cos sin sincos sincosf pow exp log ldexp"
   "libdl.so"  = "dlopen dlsym dlerror"
   "liblog.so" = "__android_log_print"
@@ -75,7 +75,10 @@ $src = Get-ChildItem (Join-Path $root "src") -Filter *.cpp | ForEach-Object { $_
 # fonts embedded with .incbin (src/assets.cpp) need the assets folder's absolute path
 $fontsDir = (Join-Path $root "assets\fonts").Replace('\', '/')
 . (Join-Path $root "serif_font.ps1")
-[IO.File]::WriteAllText((Join-Path $out "pm_assets.h"), (pmAssetsHeader $fontsDir $Serif))
+$sketchBundle = (Join-Path $root "assets\sketch\phisketch_android.bundle").Replace('\', '/')
+if (-not (Test-Path -LiteralPath $sketchBundle)) { throw "sketch bundle missing: $sketchBundle" }
+$assetsHeader = (pmAssetsHeader $fontsDir $Serif) + "#define PM_SKETCH_BUNDLE `"$sketchBundle`"`n"
+[IO.File]::WriteAllText((Join-Path $out "pm_assets.h"), $assetsHeader)
 $mod = Join-Path $out "libPhiMeMod.so"
 & "$llvm\clang++.exe" @common "-std=c++17" "-fvisibility=hidden" "-nostdinc++" "-I$out" "-idirafter$(Join-Path $root 'src\third_party\libc')" @link "-Wl,-soname,libPhiMeMod.so" `
   @src @stubLibs -o $mod

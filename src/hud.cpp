@@ -250,8 +250,20 @@ static Obj* g_recent[64];                // taps / holds already reported (a fla
 static int g_recentI = 0;
 static float g_hits[16];
 static int g_hitN = 0;
+// 视觉暂留: every hit leaves a small tick at its offset (thinner and shorter than the pointer, standing above the bar,
+// in the judgement's colour) that holds a moment, then fades away; the oldest tick is reused when all are showing
+static const int kTrail = 32;
+static const float kTrailHold = 0.25f, kTrailLife = 2.6f, kTrailAlpha = 0.9f;
+static Handle g_trail[kTrail];
+static float g_trailT[kTrail];
+static Color g_trailC[kTrail];
+static int g_trailNext = 0, g_trailLive = 0;
+static float g_trailY = 0;  // the ticks' centre: above the bar
 
 void hudOffsetHit(Obj* note, float offset) {
+    sketchHit(note, offset);
+    latencyHit(note, offset);
+    replayHit(note, offset);
     if (!g_cfg.offsetBar && !g_cfg.earlyLate) return;
     for (Obj* r : g_recent)
         if (r == note) return;
@@ -384,6 +396,8 @@ static void offBuild(Obj* sc) {
     g_offText.clear();
     g_offTick.clear();
     for (Handle& h : g_offSeg) h.clear();
+    for (int i = 0; i < kTrail; i++) g_trail[i].clear(), g_trailT[i] = kTrailLife;
+    g_trailNext = g_trailLive = 0;
     for (Obj*& r : g_recent) r = nullptr;
     g_hitN = 0;
     g_px = g_pv = g_pTarget = 0;
@@ -422,6 +436,17 @@ static void offBuild(Obj* sc) {
                           Vec2{tw, g_offBarH * 2.4f}, tw * 0.5f);
         place(rt(tick), Vec2{0.5f, 1}, Vec2{0.5f, 0.5f}, Vec2{0, g_offBarY}, Vec2{tw, g_offBarH * 2.4f});
         g_offTick.set(tick);
+        if (g_cfg.offsetTrail) {  // made before the pointer, so they are drawn under it
+            // above the bar, standing on it with a small gap (like ADOFAI's hit marks)
+            Vec2 ts{fs * 0.11f < 2 ? 2 : fs * 0.11f, fs * 0.38f};
+            g_trailY = g_offBarY + g_offBarH * 0.5f + fs * 0.07f + ts.y * 0.5f;
+            for (int i = 0; i < kTrail; i++) {
+                Obj* m = image(root, "trail", SPR_ROUND, Color{1, 1, 1, 0}, Vec2{0.5f, 1}, Vec2{0, g_trailY}, ts, ts.x * 0.5f);
+                place(rt(m), Vec2{0.5f, 1}, Vec2{0.5f, 0.5f}, Vec2{0, g_trailY}, ts);
+                setActive(gameObject(m), false);
+                g_trail[i].set(m);
+            }
+        }
         Vec2 ps{fs * 0.22f, fs * 0.95f};
         Obj* p = image(root, "pointer", SPR_ROUND, rgb(0xFFFFFF), Vec2{0.5f, 1}, Vec2{0, g_offBarY}, ps, ps.x * 0.5f);
         place(rt(p), Vec2{0.5f, 1}, Vec2{0.5f, 0.5f}, Vec2{0, g_offBarY}, ps);
@@ -438,6 +463,43 @@ static void offBuild(Obj* sc) {
     LOG("hud: timing bar %s (size %d%%), EARLY / LATE %s (small P %s), under a %d px combo label (align %d)",
         g_cfg.offsetBar ? "on" : "off", g_cfg.offsetSize, g_cfg.earlyLate ? "on" : "off", g_cfg.earlyLatePerfect ? "too" : "no",
         fs, a);
+}
+
+// a hit's offset -> the bar's x (early on the left)
+static float barX(float off) {
+    float lim = g_win[3] > 0 ? g_win[3] : 0.22f, x = off > lim ? lim : off < -lim ? -lim : off;
+    return -x / lim * (g_offW / 2);
+}
+static void trailAdd(float off, int grade) {
+    int i = g_trailNext;
+    Obj* m = (Obj*)g_trail[i].get();
+    if (!alive(m)) return;
+    g_trailNext = (i + 1) % kTrail;
+    if (g_trailT[i] >= kTrailLife) {
+        setActive(gameObject(m), true);
+        g_trailLive++;
+    }
+    g_trailT[i] = 0;
+    g_trailC[i] = gradeColor(grade);
+    setPos(rt(m), Vec2{barX(off), g_trailY});
+    setColor(m, Color{g_trailC[i].r, g_trailC[i].g, g_trailC[i].b, kTrailAlpha});
+}
+static void trailTick(float dt) {
+    if (!g_trailLive) return;
+    for (int i = 0; i < kTrail; i++) {
+        if (g_trailT[i] >= kTrailLife) continue;
+        Obj* m = (Obj*)g_trail[i].get();
+        g_trailT[i] += dt;
+        if (!alive(m)) continue;
+        if (g_trailT[i] >= kTrailLife) {
+            setActive(gameObject(m), false);
+            g_trailLive--;
+            continue;
+        }
+        if (g_trailT[i] <= kTrailHold) continue;
+        float u = (g_trailT[i] - kTrailHold) / (kTrailLife - kTrailHold), a = (1 - u) * (1 - u) * kTrailAlpha;
+        setColor(m, Color{g_trailC[i].r, g_trailC[i].g, g_trailC[i].b, a});
+    }
 }
 
 static void offTick(Obj* sc) {
@@ -474,6 +536,7 @@ static void offTick(Obj* sc) {
             sum += g_hits[i];
             n++;
             if (g > worst) worst = g, textOff = g_hits[i];
+            trailAdd(g_hits[i], g);
         }
         g_hitN = 0;
         if (n) {
@@ -523,6 +586,7 @@ static void offTick(Obj* sc) {
             setColor(p, Color{g_pCol.r + (1 - g_pCol.r) * u, g_pCol.g + (1 - g_pCol.g) * u, g_pCol.b + (1 - g_pCol.b) * u, 1});
         }
     }
+    trailTick(dt);
     // EARLY / LATE: pops in (scale 1.25 -> 1), stays, fades out
     Obj* t = (Obj*)g_offText.get();
     if (alive(t) && g_txtT < 0.8f) {
@@ -545,6 +609,8 @@ static void offTick(Obj* sc) {
 
 static void hk_SC_Update(Obj* self, const MethodInfo* m) {
     orig_SC_Update(self, m);
+    if (courseClean()) return;  // the game's course mode: the game's own HUD
+    retryScore(self);           // 自动重开: only works when a count changed
     PerfScope ps(PF_HUD);
     configLoad();
     offTick(self);

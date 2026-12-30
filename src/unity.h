@@ -44,6 +44,7 @@ void setTextStr(Obj* textComp, Il2CppString* s);  // no allocation: reuse a cach
 // readback of a game Text (null / 0 when missing)
 Il2CppString* textStr(Obj* textComp);
 Obj* textFont(Obj* textComp);
+void useSketchFont(Obj* textComp);
 void setTextFont(Obj* textComp, Obj* font);
 int textFontSize(Obj* textComp);
 int textAlignment(Obj* textComp);
@@ -146,6 +147,10 @@ void ensureEventSystem();
 
 // global per-frame callback (Canvas.willRenderCanvases: after animation, before rendering)
 void onEveryFrame(il2cpp::NativeCallback cb);
+// like onEveryFrame, and the one callback that still runs while cleanCheck() says the game's course mode is on
+void onEveryFrameAlways(il2cpp::NativeCallback cb, bool (*cleanCheck)());
+// Runs last, including course mode, through the same once-per-frame dispatcher.
+void onEveryFrameCleanup(il2cpp::NativeCallback cb);
 
 // misc
 Obj* findFont();

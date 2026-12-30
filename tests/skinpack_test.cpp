@@ -263,7 +263,7 @@ void errorTests() {
     { Mini m; snprintf(m.items[4].name, 256, "other/hold.png"); m.run(SKE_MISSING_FILE, "assets cannot come from another folder"); }
     { Mini m; m.items[0].raw = ~0u; m.run(SKE_ZIP_UNSUPPORTED, "ZIP64 size marker"); }
     { Mini m; zip(z, m.items, m.count); set16(z.p + z.n - 14, 4097); set16(z.p + z.n - 12, 4097); expect(z, SKE_TOO_BIG, "entry count cap"); }
-    { Mini m; for (int i = 1; i <= 4; ++i) m.items[i].raw = 25u * 1024 * 1024; m.run(SKE_TOO_BIG, "total needed size cap before allocation"); }
+    { Mini m; for (int i = 1; i <= 4; ++i) m.items[i].raw = 70u * 1024 * 1024; m.run(SKE_TOO_BIG, "total needed size cap before allocation"); }
     { Mini m; zip(z, m.items, m.count); uint32_t cd = u32(z.p + z.n - 6); set32(z.p + cd + 42, z.n - 2); expect(z, SKE_ZIP_CORRUPT, "local header offset out of range"); }
     { Mini m; zip(z, m.items, m.count); set32(z.p + z.n - 6, z.n); expect(z, SKE_ZIP_CORRUPT, "central offset out of range"); }
     { Mini m; zip(z, m.items, m.count); z.p[0] = 0; expect(z, SKE_ZIP_CORRUPT, "bad local signature"); }
@@ -274,7 +274,7 @@ void errorTests() {
       m.run(SKE_OK, "hit FX grid larger than the image is shrunk", "hitFx grid"); }
     { Mini m; m.items[m.count++] = item("hold_mh.png", m.png, 33); m.info("holdAtlasMH: [1000, 1000]\n"); m.run(SKE_OK, "multi-highlight atlas shrunk", "hold_mh.png"); }
     SkinPack p = {}; SkinResult r = {};
-    bool ok = !skinPackLoad(nullptr, 64u * 1024 * 1024 + 1, &p, &r) && r.err == SKE_TOO_BIG;
+    bool ok = !skinPackLoad(nullptr, 256u * 1024 * 1024 + 1, &p, &r) && r.err == SKE_TOO_BIG;
     skinPackFree(&p); check(ok, "input size cap before reading memory");
 }
 
@@ -299,7 +299,7 @@ void yamlTests() {
     const char* values[] = {
         "hitFx: [1]\n", "hitFx: [1, 2, 3]\n", "hitFx: [1.5, 2]\n", "hitFx: true\n", "hitFx: ['1', 2]\n",
         "hitFxDuration: 0\n", "hitFxDuration: -0.5\n", "hitFxDuration: 10.01\n", "hitFxScale: 1e9999\n",
-        "hitFxScale: 1e-9999\n", "hitFxScale: NaN\n", "hitFxScale: '1'\n", "holdAtlas: [0, 4097]\n",
+        "hitFxScale: 1e-9999\n", "hitFxScale: NaN\n", "hitFxScale: '1'\n", "holdAtlas: [0, 16385]\n",
         "colorGood: 4294967296\n", "colorGood: 0x100000000\n", "colorGood: -1\n", "hitFxTinted: 1\n",
         "holdRepeat: 'true'\n", "name: [1, 2]\n", "author: true\n"
     };
