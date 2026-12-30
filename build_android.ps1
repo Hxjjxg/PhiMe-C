@@ -5,10 +5,21 @@
 # Output: mod/out/android/libPhiMeMod.so  (the mod)
 #         mod/out/android/libmain.so      (loader that replaces Unity's libmain.so)
 # -Serif: see build_ios.ps1 (Local = your own font from serif.local.txt; Source = Source Serif 4, shareable)
-param([ValidateSet("Local", "Source")][string]$Serif = "Local")
+param(
+  [ValidateSet("Local", "Source")][string]$Serif = "Local",
+  [string]$LlvmDir = ""
+)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
-$llvm = "C:\Program Files\LLVM\bin"
+$llvm = $LlvmDir
+if (-not $llvm) {
+  $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+  if ($clang) { $llvm = Split-Path $clang.Source }
+  else { $llvm = "C:\Program Files\LLVM\bin" }
+}
+if (-not (Test-Path (Join-Path $llvm "clang++.exe"))) {
+  throw "LLVM not found; pass -LlvmDir <LLVM bin directory> or add clang.exe to PATH"
+}
 $out = Join-Path $root "out\android"
 $stubDir = Join-Path $out "stubs"
 New-Item -ItemType Directory -Force $out, $stubDir | Out-Null
@@ -21,7 +32,7 @@ $link = @("-shared", "-fuse-ld=lld", "-Wl,-z,max-page-size=16384", "-Wl,--build-
 
 # ---- link-time stubs for system libraries ----
 $stubs = @{
-  "libc.so"   = "open read pread lseek write close mkdir rmdir rename unlink _exit stat time snprintf vsnprintf strlen strcmp memcmp memcpy memmove memset calloc malloc realloc free qsort getenv usleep pthread_create pthread_detach __errno"
+  "libc.so"   = "open read pread lseek write close mkdir rmdir rename unlink _exit stat time snprintf vsnprintf strlen strcmp memcmp memcpy memmove memset calloc malloc realloc free qsort getenv usleep pthread_create pthread_detach __errno dl_iterate_phdr"
   "libm.so"   = "cos sin sincos sincosf pow exp log ldexp"
   "libdl.so"  = "dlopen dlsym dlerror"
   "liblog.so" = "__android_log_print"

@@ -1,5 +1,6 @@
 # build output
 out/
+dependencies/
 
 # signing key (never commit)
 *.keystore

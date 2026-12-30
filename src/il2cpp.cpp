@@ -1,4 +1,5 @@
 #include "il2cpp.h"
+#include "android_elf.h"
 #include "core_sync.h"
 #include "delegate_cache.h"
 
@@ -18,18 +19,37 @@ static void* libHandle() {
 
 void* optionalApi(const char* name) {  // (null if this build lacks it; nothing depends on it)
     void* h = libHandle();
+#if defined(__ANDROID__)
+    if (h) return dlsym(h, name);
+    androidElf::Exports exports = androidElf::loaded("libil2cpp.so");
+    return exports.symbols ? exports.find(name) : nullptr;
+#else
     return h ? dlsym(h, name) : nullptr;
+#endif
 }
 
 bool resolveApi() {
+    static bool resolved = false;
+    if (resolved) return true;
     void* h = libHandle();
+#if defined(__ANDROID__)
+    androidElf::Exports exports;
+    if (!h) exports = androidElf::loaded("libil2cpp.so");
+    if (!h && !exports.symbols) return false;
+#define PM_FIND(name) (h ? dlsym(h, name) : exports.find(name))
+#else
     if (!h) return false;
+#define PM_FIND(name) dlsym(h, name)
+#endif
     bool ok = true;
 #define PM_API(ret, name, args)                              \
-    name = (ret(*) args)dlsym(h, #name);                     \
-    if (!name) { ok = false; }
+    name = (ret(*) args)PM_FIND(#name);                      \
+    if (!name) { LOG("IL2CPP missing API: %s", #name); ok = false; }
 #include "il2cpp_api.inl"
 #undef PM_API
+#undef PM_FIND
+    if (ok) LOG("IL2CPP API resolved (%s)", h ? "dlopen" : "loaded ELF");
+    resolved = ok;
     return ok;
 }
 
@@ -39,7 +59,8 @@ bool resolveApi() {
 // class-initialised after those defaults, just before the runtime creates the domain itself, so wait for it and
 // then a little longer. il2cpp_domain_get_assemblies ignores its domain argument (static assembly list).
 bool ready() {
-    if (!il2cpp_get_corlib || !il2cpp_get_corlib()) return false;
+    if (!il2cpp_get_corlib || !il2cpp_domain_get_assemblies ||
+        !il2cpp_assembly_get_image || !il2cpp_image_get_name || !il2cpp_get_corlib()) return false;
     typedef bool (*IsInitedFn)(Il2CppClass*);
     static IsInitedFn isInited = (IsInitedFn)optionalApi("il2cpp_class_is_inited");
     static int settle = 0;
@@ -53,6 +74,7 @@ bool ready() {
     }
     size_t n = 0;
     void** asms = il2cpp_domain_get_assemblies(nullptr, &n);
+    if (!asms) return false;
     for (size_t i = 0; i < n; i++) {
         const char* nm = il2cpp_image_get_name(il2cpp_assembly_get_image(asms[i]));
         if (nm && strcmp(nm, "Assembly-CSharp.dll") == 0) return true;

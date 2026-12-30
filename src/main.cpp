@@ -146,7 +146,8 @@ static void* initThread(void*) {
         usleep(100000);
     }
     if (!up) {
-        pm_log("IL2CPP not found, mod disabled");
+        pm_log("IL2CPP init timed out: %s, mod disabled", api ?
+               "VM or Assembly-CSharp.dll not ready" : "library not visible or required API missing");
         return nullptr;
     }
     if (!newestCopy()) return nullptr;
