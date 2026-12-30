@@ -18,11 +18,11 @@ PracticeSession g_prac;
 
 static struct {
     // ProgressControl
-    int pcNow, pcOffset, pcAas, pcJc, pcScore, pcPlaying, pcPauseBar, pcAudioTime, pcStartTime, pcFirst, pcFirstGuide;
+    int pcNow, pcOffset, pcAas, pcJc, pcScore, pcPlaying, pcPauseBar, pcPauseCam, pcAudioTime, pcStartTime, pcFirst, pcFirstGuide;
     int scoreFloats[2], scoreInts[8], scoreFlags[2], scComboLabel, scComboNum;
     const MethodInfo* pcPlay;
     // AddressableAudioSource
-    int aasTime, aasSrc, aasKey;
+    int aasTime, aasSrc, aasKey, aasPlayFlag;
     const MethodInfo *aasSeek, *aasLen;
     // JudgeControl
     int jcLines, jcSorted, jcStart, jcEnd, jcStop, jcNum;
@@ -54,6 +54,9 @@ static Obj* volatile g_filterRaw = nullptr;  // compared on the audio thread (no
 static float g_clock = 0;     // audio clip time we feed to the game while practising
 static char g_songKey[128];   // keeps the last section when replaying the same song
 static float g_songKeyLen = 0;  // that song's length (g_prac.songLen is cleared at every level start)
+static PracticeState g_preEditSt = PR_IDLE;  // state before opening the editor, restored by 继续
+static bool g_didPreview = false;            // true if A/B was dragged while the editor was open
+static bool g_leaving = false;               // true while exiting/restarting Level so practiceFrame won't kill Pause coroutine
 
 // ---------------- small helpers ----------------
 static int listView(Obj* list, Obj*** out) {
@@ -384,7 +387,7 @@ static float lineUnit(Obj* jl, char* base, int n) {
 // Recreate the chart at chart time `t`: notes with time in [from, to] get fresh objects.
 static void reseed(float t, float from, float to, bool late = false) {
     Obj* pc = (Obj*)g_pc.get();
-    if (!alive(pc)) return;
+    if (!alive(pc) || g_leaving) return;
     blocksRewind(t);
     Obj* jc = fld<Obj*>(pc, P.pcJc);
     if (!alive(jc)) return;
@@ -512,6 +515,7 @@ static float g_lastPreview = -1;
 void practicePreview(float t) {
     if (t == g_lastPreview) return;
     g_lastPreview = t;
+    g_didPreview = true;
     reseed(t, t, t + 3.f, true);  // only the next few seconds: cheap enough to redo on every drag frame
 }
 
@@ -543,6 +547,10 @@ static void hidePauseMenu(bool hide) {
     Obj* bar = pauseBar();
     if (alive(bar)) setActive(bar, !hide);
     Obj* pc = (Obj*)g_pc.get();
+    if (alive(pc) && P.pcPauseCam >= 0) {  // (the menu's blur source: off while hidden, back on when it shows)
+        Obj* cam = fld<Obj*>(pc, P.pcPauseCam);
+        if (alive(cam)) setEnabled(cam, !hide);
+    }
     Obj* jc = alive(pc) ? fld<Obj*>(pc, P.pcJc) : nullptr;
     if (alive(jc)) fld<bool>(jc, P.jcStop) = hide;  // no touch judging while the editor is up
 }
@@ -589,7 +597,7 @@ static void clearLevelOver() {
 
 static void startRun() {
     Obj* pc = (Obj*)g_pc.get();
-    if (!alive(pc)) return;
+    if (!alive(pc) || g_leaving) return;
     // a loop restart while a resume session still ran: end it first, or its end would put back the judged flags of
     // the notes made again here (they would vanish unplayed in the new loop)
     resumeAbort();
@@ -607,7 +615,7 @@ static void startRun() {
 
 void practiceStart() {
     Obj* pc = (Obj*)g_pc.get();
-    if (!alive(pc)) return;
+    if (!alive(pc) || g_leaving) return;
     if (!chartReady()) {  // runs from practiceFrame as soon as it is
         if (!g_startPending) LOG("practice: start waits for the chart to load");
         g_startPending = true;
@@ -632,61 +640,161 @@ void practiceStart() {
         g_prac.flow, g_flowApplied, g_prac.loop, g_prac.keepPitch);
 }
 
-// Leaving the editor without practising: the whole chart goes back to the beginning (fresh notes, score
-// zero, music at 0) and the game's pause menu is shown, so practice progress never carries into a normal run.
+// Leaving the editor without practising: reset to the start of the whole song and play without showing the
+// game's pause menu (practice levels keep the pause menu hidden; exit/restart/resume live in the editor).
 void practiceCancelEdit() {
+    Obj* pc = (Obj*)g_pc.get();
     resumeAbort();
     editorClose();
+    clearLevelOver();
     reseed(0, -1, g_prac.songLen + 10);
     resetScore();
-    clearLevelOver();
     seekAudio(0);
-    hidePauseMenu(false);
+    hidePauseMenu(true);
     g_prac.st = PR_IDLE;
     applySpeed(false);
+    if (alive(pc)) {
+        if (P.pcFirst >= 0) fld<bool>(pc, P.pcFirst) = false;
+        if (P.pcFirstGuide >= 0) fld<bool>(pc, P.pcFirstGuide) = false;
+        Obj* jc = fld<Obj*>(pc, P.pcJc);
+        if (alive(jc)) fld<bool>(jc, P.jcStop) = false;
+        playGame(pc, true);
+        fld<float>(pc, P.pcStartTime) = timeSinceLevelLoad() + 1.0f;
+    }
     LOG("practice: back to the start of the song");
 }
 
-// the hide bar preview is done: stop looping, show the game's pause menu (its 返回 leaves the level)
-// Leave the level the way the pause menu's 返回 does: its BackToChapterSelect, on a component of the pause bar. The bar
-// is activated (a hidden object cannot run the coroutine) but kept invisible. false = not found
+// Resume from where the level was paused (keeps current progress / score unless A/B was dragged).
+void practiceResume() {
+    Obj* pc = (Obj*)g_pc.get();
+    if (!alive(pc) || g_leaving) return;
+    resumeAbort();
+    editorClose();
+    if (P.pcFirst >= 0) fld<bool>(pc, P.pcFirst) = false;
+    if (P.pcFirstGuide >= 0) fld<bool>(pc, P.pcFirstGuide) = false;
+    hidePauseMenu(true);
+    Obj* jc = fld<Obj*>(pc, P.pcJc);
+    if (alive(jc)) fld<bool>(jc, P.jcStop) = false;
+    PracticeState st = (g_preEditSt == PR_RUN) ? PR_RUN : PR_IDLE;
+    g_prac.st = st;
+    bool running = (st == PR_RUN);
+    if (g_didPreview) {
+        g_didPreview = false;
+        float t = fld<float>(pc, P.pcNow);
+        if (running && t < g_prac.a) t = g_prac.a;
+        if (t < 0) t = 0;
+        reseed(t, t, running ? g_prac.b : g_prac.songLen + 10);
+        seekAudio(t);
+    }
+    applySpeed(running);
+    clearLevelOver();
+    playGame(pc, true);
+    LOG("practice: resume (state=%d, previewed=%d)", (int)st, g_didPreview);
+}
+
+// 退出 / 重开 make the same calls as the game's pause menu (Pause.Update 4.0.1.2: Retry = SceneManager.LoadScene
+// ("Level"); Back = GameInformation turnToScene "Loading" + nextScene "ChapterSelector" + LoadScene("TurnToScene"), or
+// Pause.StartNextScene). The 1.6.65 log: LoadScene("Level") returned and the level stayed (and 退出 left no log line at
+// all). So the load goes through LoadSceneAsync (same load, but its AsyncOperation tells us whether it moves), with
+// any exception caught and logged; practiceFrame logs its progress while we wait.
+static Handle g_leaveOp;
+static float g_leaveWait = 0;
+static bool loadSceneWatched(const char* name) {
+    static Il2CppClass* SM = findClass("UnityEngine.SceneManagement", "SceneManager");
+    static const MethodInfo* async = SM ? findMethod(SM, "LoadSceneAsync", 1, IL2CPP_TYPE_STRING) : nullptr;
+    static const MethodInfo* sync = SM ? findMethod(SM, "LoadScene", 1, IL2CPP_TYPE_STRING) : nullptr;
+    static Il2CppClass* AO = findClass("UnityEngine", "AsyncOperation");
+    static const MethodInfo* allow = AO ? findMethod(AO, "set_allowSceneActivation", 1) : nullptr;
+    g_leaveOp.clear();
+    g_leaveWait = 0;
+    void* a[] = {str(name)};
+    bool ok = false;
+    if (async) {
+        Obj* op = invokeObj(async, nullptr, a, &ok);
+        if (ok && op) {
+            g_leaveOp.set(op);
+            bool yes = true;
+            void* b[] = {&yes};
+            if (allow) invokeSafe(allow, op, b);
+            LOG("practice: SceneManager.LoadSceneAsync(%s) started", name);
+            return true;
+        }
+        LOG("practice: SceneManager.LoadSceneAsync(%s) %s", name, ok ? "gave no operation" : "threw (above)");
+    }
+    ok = sync && invokeSafe(sync, nullptr, a);
+    LOG("practice: SceneManager.LoadScene(%s): %s", name, !sync ? "not found" : ok ? "called" : "threw (above)");
+    return ok;
+}
+static void leaveProgress() {  // (practiceFrame, while leaving)
+    static Il2CppClass* AO = findClass("UnityEngine", "AsyncOperation");
+    static const MethodInfo* prog = AO ? findMethod(AO, "get_progress", 0) : nullptr;
+    static const MethodInfo* done = AO ? findMethod(AO, "get_isDone", 0) : nullptr;
+    Obj* op = (Obj*)g_leaveOp.get();
+    if (!op) {
+        LOG("practice: waiting %.1f s to leave, no scene operation", g_leaveWait);
+        return;
+    }
+    LOG("practice: waiting %.1f s to leave: scene load progress %.2f, done %d", g_leaveWait,
+        prog ? callm<float>(prog, op) : -1.f, done ? (int)callm<bool>(done, op) : -1);
+}
+
+// Reload the Level scene, as Pause.Update's Retry button.
+void practiceRestartLevel() {
+    g_leaving = true;
+    resumeAbort();
+    editorClose();
+    flowRestore();
+    LOG("practice: 重开");
+    loadSceneWatched("Level");
+}
+
+// 退出, our own (1.5.42): what Pause.Update's 返回 ends in (4.0.1.2) without the menu itself. BackToChapterSelect:
+// GameInformation.turnToScene "Loading" + nextScene "ChapterSelector"; else Pause.StartNextScene's coroutine, which
+// only sets turnToScene "Loading" (nextScene stays what the song select set); then LoadScene("TurnToScene").
+// (1.6.66 started that coroutine on the hidden pause bar: StartCoroutine threw NullReferenceException every time.)
 bool practiceLeaveLevel() {
     Obj* pc = (Obj*)g_pc.get();
+    if (!alive(pc)) {
+        LOG("practice: cannot leave the level (no ProgressControl)");
+        return false;
+    }
+    bool backChap = false;
     Obj* bar = pauseBar();
-    if (!alive(pc) || !bar) return false;
-    const char* bn = il2cpp_class_get_name(il2cpp_object_get_class(bar));
-    Obj* go = !strcmp(bn, "GameObject") ? bar : gameObject(bar);
     static Il2CppClass* MB = findClass("UnityEngine", "MonoBehaviour");
-    Il2CppArray* cs = MB ? componentsInChildren(go, MB) : nullptr;
+    Il2CppArray* cs = alive(bar) && MB ? componentsInChildren(
+        !strcmp(il2cpp_class_get_name(il2cpp_object_get_class(bar)), "GameObject") ? bar : gameObject(bar), MB) : nullptr;
     for (uintptr_t i = 0; cs && i < cs->max_length; i++) {
         Obj* c = (Obj*)arrayData(cs)[i];
         if (!alive(c)) continue;
         Il2CppClass* k = il2cpp_object_get_class(c);
-        if (strcmp(il2cpp_class_get_name(k), "Pause")) continue;  // the pause menu's own component
-        const MethodInfo* m = findMethod(k, "BackToChapterSelect", -1);
-        if (!m) continue;
-        // its parameters (it takes some in 4.0.x): objects null, numbers / bools 0 (false)
-        uint32_t np = il2cpp_method_get_param_count(m);
-        static uint64_t zero[8];
-        void* args[8];
-        for (uint32_t p = 0; p < np && p < 8; p++) {
-            int tt = il2cpp_type_get_type(il2cpp_method_get_param(m, p));
-            bool ref = tt == IL2CPP_TYPE_CLASS || tt == IL2CPP_TYPE_STRING || tt == IL2CPP_TYPE_SZARRAY || tt == 0x1c;
-            args[p] = ref ? nullptr : (void*)&zero[p];
-        }
-        setGroupAlpha(addCanvasGroup(go), 0);
-        setActive(go, true);
-        bool ok = invokeSafe(m, c, np ? args : nullptr);
-        LOG("practice: leaving the level via Pause.BackToChapterSelect (%u parameter(s)): %s", np, ok ? "ok" : "FAILED");
-        if (ok) return true;
+        if (strcmp(il2cpp_class_get_name(k), "Pause")) continue;
+        int off = fieldOffset(k, "BackToChapterSelect");
+        backChap = off >= 0 && fld<bool>(c, off);
+        break;
     }
-    LOG("practice: no BackToChapterSelect on the pause bar");
+    static Il2CppClass* GI = findClass("", "GameInformation");
+    static FieldInfo* fTurn = GI ? il2cpp_class_get_field_from_name(GI, "turnToScene") : nullptr;
+    static FieldInfo* fNext = GI ? il2cpp_class_get_field_from_name(GI, "nextScene") : nullptr;
+    char next[64] = "?";
+    if (fNext && !backChap) {
+        Il2CppString* s = nullptr;
+        il2cpp_field_static_get_value(fNext, &s);
+        if (s) utf8(s, next, sizeof next);
+    }
+    LOG("practice: 退出 (BackToChapterSelect %d, next scene %s)", (int)backChap, backChap ? "ChapterSelector" : next);
+    g_leaving = true;
+    resumeAbort();
+    flowRestore();
+    if (fTurn) il2cpp_field_static_set_value(fTurn, str("Loading"));
+    if (backChap && fNext) il2cpp_field_static_set_value(fNext, str("ChapterSelector"));
+    if (loadSceneWatched("TurnToScene")) return true;
+    g_leaving = false;
     return false;
 }
 
 void practicePauseToLeave() {
     Obj* pc = (Obj*)g_pc.get();
-    if (!alive(pc)) return;
+    if (!alive(pc) || g_leaving) return;
     g_prac.loop = false;
     g_prac.st = PR_IDLE;
     hidePauseMenu(false);
@@ -787,13 +895,15 @@ static void refreshSong() {
 
 static void openEditor() {
     Obj* pc = (Obj*)g_pc.get();
-    if (!alive(pc)) return;
+    if (!alive(pc) || g_leaving) return;
     resumeAbort();
     refreshSong();
     if (g_prac.songLen < 1) {
         LOG("practice: song length not available yet");
         return;
     }
+    if (g_prac.st != PR_EDIT) g_preEditSt = g_prac.st;
+    g_didPreview = false;
     if (fld<bool>(pc, P.pcPlaying)) playGame(pc, false);
     applySpeed(false);
     hidePauseMenu(true);
@@ -877,6 +987,20 @@ static void practiceFrame(void*) {
     }
     PM_ONCE("practice: frame callback alive");
     float dt = unscaledDt();
+    // 退出 / 重开 load another scene; if this level is still here 3 s later, the load never happened (reported
+    // as a frozen screen with nothing to tap): say so and give the game's pause menu back
+    float waited = g_leaveWait;
+    g_leaveWait = g_leaving ? g_leaveWait + dt : 0;
+    if (g_leaving && g_leaveWait < 3.f && (int)g_leaveWait != (int)waited) leaveProgress();  // at 1 s and 2 s
+    if (g_leaving && g_leaveWait >= 3.f) {
+        leaveProgress();
+        g_leaveWait = 0;
+        LOG("practice: still in the level 3 s after 退出 / 重开 (playing %d, editor %d, time %.2f): pause menu shown",
+            (int)fld<bool>(pc, P.pcPlaying), (int)editorIsOpen(), fld<float>(pc, P.pcNow));
+        g_leaving = false;
+        practicePauseToLeave();
+        return;
+    }
     ensureFilter();
     if (editorIsOpen()) editorTick(dt);
     entryTick();
@@ -944,6 +1068,14 @@ static void practiceFrame(void*) {
             LOG("practice: end of song, back to the section editor");
             openEditor();
         }
+    } else if (g_autoOpened && !maskPreviewLevel()) {
+        // Practice mode never shows the game's pause menu: any pause (double-tapping the pause button or
+        // swiping up to background via OnApplicationPause) opens the practice UI directly.
+        Obj* bar = pauseBar();
+        if (!playing || (alive(bar) && activeSelf(bar))) {
+            if (g_prac.st != PR_EDIT) openEditor();
+            else hidePauseMenu(true);
+        }
     }
 }
 
@@ -988,6 +1120,12 @@ static void hk_SC_Update(Obj* self, const MethodInfo* m) {
 static void hk_AAS_Update(Obj* self, const MethodInfo* m) {
     orig_AAS_Update(self, m);
     if (courseClean() || g_prac.st == PR_OFF || self != g_aas.get()) return;
+    // During PlayScheduled(1.0) lead-in, AudioSource.isPlaying is already true while playFlag is still false
+    // and AudioSource.time stays frozen at startTime. Wait for playFlag so g_clock never runs ahead of music.
+    if (P.aasPlayFlag >= 0 && !fld<bool>(self, P.aasPlayFlag)) {
+        g_clock = fld<float>(self, P.aasTime);
+        return;
+    }
     Obj* src = musicSource();
     if (!audioPlaying(src)) return;  // lead-in before the music starts stays the game's own
     float at = audioTime(src);
@@ -1029,6 +1167,12 @@ void practiceLevelStart(Obj* pc) {
     flowStartDiag(pc);
     flowRestore();
     g_prac.st = PR_OFF;
+    g_clock = 0;
+    g_lastPreview = -1;
+    g_overBlocked = false;
+    g_didPreview = false;
+    g_leaving = false;
+    g_preEditSt = PR_IDLE;
     g_btn.clear();
     g_filter.clear();
     g_filterRaw = nullptr;
@@ -1310,6 +1454,7 @@ static void onModeSeg(void* user) {
     LOG("song select: course=%d", g_cfg.course);
     Obj* ss = (Obj*)g_ss.get();
     if (alive(ss)) courseSongSelect(ss);  // its records (course / normal) are what song select shows now
+    rksModeChanged();                     // and the player bar's RKS: 课题 RKS (orange) or the game's
 }
 
 static void pinRow() {
@@ -1599,11 +1744,13 @@ bool practiceInstall() {
     P.pcScore = fieldOffset(PC, "scoreControl");
     P.pcPlaying = fieldOffset(PC, "isPlaying");
     P.pcPauseBar = fieldOffset(PC, "pauseBar");
+    P.pcPauseCam = fieldOffset(PC, "pauseCamera");
     P.pcAudioTime = fieldOffset(PC, "audioTime");
     P.pcPlay = findMethod(PC, "Play", 1, IL2CPP_TYPE_BOOLEAN);
     P.aasTime = fieldOffset(AAS, "time");
     P.aasSrc = fieldOffset(AAS, "audioSource");
     P.aasKey = fieldOffset(AAS, "clipKey");
+    P.aasPlayFlag = fieldOffset(AAS, "playFlag");
     P.aasSeek = findMethod(AAS, "Seek", 1);
     P.aasLen = findMethod(AAS, "get_ClipLength", 0);
     P.jcLines = fieldOffset(JC, "judgeLineControls");

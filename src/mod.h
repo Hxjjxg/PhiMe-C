@@ -2,8 +2,8 @@
 #include "unity.h"
 #include "perf.h"
 
-#define PM_VERSION "1.5.37"
-#define PM_VERSION_NUM 10537 // major * 10000 + minor * 100 + patch (PhiMe_Claim)
+#define PM_VERSION "1.5.49"
+#define PM_VERSION_NUM 10549 // major * 10000 + minor * 100 + patch (PhiMe_Claim)
 
 struct ModConfig {
     bool loaded = false;
@@ -127,6 +127,10 @@ bool detailsImportFile(const char* path, int* records, int* course);
 // course records (course.cpp), for the PhiMe save file; courseRecMerge needs a prefSave() afterwards
 bool courseRecGet(const char* id, const char* lv, int* s, float* a, bool* c);
 void courseRecMerge(const char* id, const char* lv, int s, float a, bool c);
+// 课题 RKS (rks.cpp / b30.cpp): the RKS of the course records, shown in orange while 课题模式判定 is on
+float b30CourseRks(int* charts);  // -1 if the song list cannot be read
+void rksCourseChanged();          // a course record changed: recompute it when next shown
+void rksModeChanged();            // the switch was flipped: the RKS texts on screen show the other one
 // savedata.cpp: PhiMe's data inside the game's cloud save, the dialog card, the first-run welcome (save import /
 // export and the all-unlocked save were removed for the release: mod/disabled/saves)
 bool savedataInstall();
@@ -215,6 +219,7 @@ bool maskPreviewStart();   // song select: select Rrhar'il AT and start it (fals
 void panelCloseNow();      // panel.cpp
 void practicePauseToLeave();  // practice.cpp: stop the loop, show the game's pause menu
 bool practiceLeaveLevel();    // practice.cpp: the pause menu's 返回, invisibly (false = not found)
+Obj* practiceBackIcon(Obj* parent, Vec2 pos, float size);  // practice_ui.cpp: the white '<' icon (RawImage)
 bool skipInstall();                       // skip.cpp: SKIP pill for long intros and after the last note
 void skipLevelStart(Obj* progressControl);  // ProgressControl.Start, after the original
 void resAccStart(Obj* levelOverControl);  // LevelOverControl.Start, before the original

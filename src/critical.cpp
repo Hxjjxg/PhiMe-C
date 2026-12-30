@@ -478,7 +478,7 @@ bool critRunNotes(Obj* num, void (*orig)(Obj*, const MethodInfo*), const MethodI
         for (int i = 0; i < n && held < 64; i++) {
             Obj* cc = items[i];
             Obj* note = cc ? fld<Obj*>(cc, C.ccNote) : nullptr;
-            if (!note) continue;
+            if (!note || noteIsFake(note)) continue;  // (a fake keeps isJudged on and its realTime far away)
             bool a = fld<bool>(cc, C.ccJudged), b = fld<bool>(note, C.noteJudged);
             if (!a && !b) continue;
             float off = fld<float>(note, C.noteTime) - now, t = absf(off);
@@ -514,7 +514,7 @@ bool critRunNotes(Obj* num, void (*orig)(Obj*, const MethodInfo*), const MethodI
             g_holds[holds++] = HoldSnap{h};
             if (fld<bool>(h, C.hJudged)) continue;
             Obj* note = fld<Obj*>(h, C.hNote);
-            if (!note || !(fld<bool>(h, C.hIsJudged) || fld<bool>(note, C.noteJudged))) continue;
+            if (!note || noteIsFake(note) || !(fld<bool>(h, C.hIsJudged) || fld<bool>(note, C.noteJudged))) continue;
             float t = absf(fld<float>(note, C.noteTime) - now);
             if (counting) hudOffsetHit(h, fld<float>(note, C.noteTime) - now);
             if (t >= pr) continue;
@@ -530,8 +530,10 @@ bool critRunNotes(Obj* num, void (*orig)(Obj*, const MethodInfo*), const MethodI
     if (alive(critFx)) fld<Obj*>(sc, C.scPrefab) = critFx;
     g_fxMode = 1;
     uint64_t o0 = perfNow();
+    long long u0 = perfHeapUsed();
     orig(num, m);
     uint64_t o1 = perfNow();
+    perfAlloc(PF_GAME_NOTES, u0);
     sketchAfterNotes(num);
     perfAdd(PF_GAME_NOTES, o1 - o0);
     tOrig += o1 - o0;

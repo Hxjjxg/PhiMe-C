@@ -184,7 +184,8 @@ static void hk_JC_Update(Obj* self, const MethodInfo* m) {
     Obj* pc = fld<Obj*>(self, O.jcPC);
     Obj* li = pc ? fld<Obj*>(pc, O.pcLevelInfo) : nullptr;
     bool judging = pc && fld<float>(pc, O.pcNow) >= 0 && (replay || !fld<bool>(self, O.jcStop));
-    if (judging && li && fld<bool>(li, O.liCanPause) && O.checkPause) {
+    // (a replay level has no game pause button: its own '<' leaves, its bar pauses - replay.cpp)
+    if (judging && li && fld<bool>(li, O.liCanPause) && O.checkPause && !replayLevelActive()) {
         for (int i = 0; i < n; i++)
             if (fingers[i] && fld<int>(fingers[i], O.fPhase) == 0) callm<void>(O.checkPause, self, i);
     }

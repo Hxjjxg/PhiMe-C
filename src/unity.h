@@ -21,6 +21,7 @@ void setActive(Obj* go, bool on);
 void place(Obj* rt, Vec2 anchor, Vec2 pivot, Vec2 pos, Vec2 size);
 void stretch(Obj* rt, float inset = 0);
 void setPos(Obj* rt, Vec2 pos);
+void setAnchorPivot(Obj* rt, Vec2 anchor, Vec2 pivot);  // anchorMin = anchorMax = anchor; pos / size untouched
 void setScale(Obj* rt, float s);
 
 // visuals

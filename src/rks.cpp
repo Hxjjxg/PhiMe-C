@@ -20,9 +20,34 @@ static struct {
     const MethodInfo *get, *overflow;
     int pbcRank, sfcRks;
 } K;
-static float g_known = -1;  // the RKS last shown (outside a result screen, or after a result's count-up)
+// the RKS last shown (outside a result screen, or after a result's count-up): [0] the game's, [1] 课题 RKS
+static float g_known[2] = {-1, -1};
+
+// 课题 RKS: while 课题模式判定 is on (the song select switch), every RKS text here shows the RKS of the course records
+// (b30.cpp b30CourseRks: the same Best 27 + Phi 3 rule) in orange; switched off, the game's own again.
+static const Color kCourse{1.f, 0.6f, 0.24f, 1.f};
+static bool courseMode() { return g_cfg.course && !courseClean(); }
+static int modeIdx() { return courseMode() ? 1 : 0; }
+static float g_courseRks = -1;
+static bool g_courseDirty = true;
+void rksCourseChanged() { g_courseDirty = true; }  // course.cpp: a course record was written
+static bool courseNow(float* out) {
+    if (g_courseDirty) {
+        g_courseDirty = false;
+        int n = 0;
+        uint64_t t0 = perfNow();
+        g_courseRks = b30CourseRks(&n);
+        static int logged = 0;
+        if (logged++ < 20)
+            LOG("rks: 课题 RKS %.4f from %d course records (%.1f ms)", g_courseRks, n, (perfNow() - t0) / 1e6);
+        if (g_courseRks < 0) g_courseDirty = true;  // the song list was not there yet: again next time
+    }
+    *out = g_courseRks;
+    return g_courseRks >= 0 && g_courseRks < 100;
+}
 
 static bool rksNow(float* out) {
+    if (courseMode()) return courseNow(out);
     FieldInfo* f = K.GI ? il2cpp_class_get_field_from_name(K.GI, "_main") : nullptr;
     Obj* gi = nullptr;
     if (f) il2cpp_field_static_get_value(f, &gi);
@@ -36,8 +61,11 @@ static int thousandths(float v) { return (int)(v * 1000 + 0.5f); }
 // whenever the game has replaced it.
 struct Kept {
     Handle t, s;
+    Color orig;  // the text's own color (white on the player bar), back when 课题 RKS is switched off
 };
 static Kept g_kept[4];
+static Handle g_text;  // the result's count-up text (it colors itself while counting)
+static float g_t = -1, g_watch = -1;
 static void showRks(Obj* t, float v) {
     char b[24];
     snprintf(b, sizeof b, "%d.%03d", thousandths(v) / 1000, thousandths(v) % 1000);
@@ -49,16 +77,21 @@ static void showRks(Obj* t, float v) {
     for (int i = 0; i < 4 && slot < 0; i++)
         if (!alive((Obj*)g_kept[i].t.get())) slot = i;
     if (slot < 0) slot = 0;
-    if (g_kept[slot].t.get() != t) g_kept[slot].t.set(t);
+    if (g_kept[slot].t.get() != t) {
+        g_kept[slot].t.set(t);
+        g_kept[slot].orig = getColor(t);
+    }
     g_kept[slot].s.set(s);
+    bool counting = t == g_text.get() && g_t >= 0;
+    if (!counting) setColor(t, courseMode() ? kCourse : g_kept[slot].orig);
 }
 static void wide(Obj* t) {
     if (K.overflow) callm<void>(K.overflow, t, 1);  // Overflow: one more digit must not be cut off
 }
 
 // ---- the result screen ----
-static Handle g_text, g_line, g_pill, g_pillText;
-static float g_from = 0, g_to = 0, g_watch = -1, g_t = -1, g_lineW = 0, g_lineH = 2;
+static Handle g_line, g_pill, g_pillText;
+static float g_from = 0, g_to = 0, g_lineW = 0, g_lineH = 2;
 static Color g_white{1, 1, 1, 1};  // the number's own color
 static Vec2 g_pillPos;
 static const float kWait = 0.9f, kCount = 1.4f, kPulse = 0.35f, kWarm = 0.3f, kCool = 0.6f, kPillDelay = 0.15f,
@@ -147,7 +180,7 @@ static void rksFrame(void*) {
             LOG("rks: %.4f -> %.4f (+%d.%03d), counting up", g_from, g_to, d / 1000, d % 1000);
         } else if (g_watch > 12) {
             showRks(t, now);
-            g_known = now;
+            g_known[modeIdx()] = now;
             stopAnim();
         }
         return;
@@ -180,7 +213,7 @@ static void rksFrame(void*) {
         setScale(rt(t), 1);
         setColor(t, g_white);
         showRks(t, g_to);
-        g_known = g_to;
+        g_known[modeIdx()] = g_to;
         g_text.clear();
         g_t = -1;  // the line and the capsule stay
     }
@@ -205,6 +238,20 @@ static void keepFrame(void*) {
         if (logged++ < 2) LOG("rks: the game rewrote the RKS text, back to 3 decimals");
     }
 }
+// the song select switch (课题模式判定 on / off): every RKS text on screen shows the other RKS now
+void rksModeChanged() {
+    float now;
+    bool have = rksNow(&now);
+    int n = 0;
+    for (Kept& k : g_kept) {
+        Obj* t = (Obj*)k.t.get();
+        if (!alive(t) || (t == g_text.get() && (g_t >= 0 || g_watch >= 0))) continue;
+        if (have) showRks(t, now), n++;
+    }
+    if (have) g_known[modeIdx()] = now;
+    LOG("rks: %s RKS shown (%.4f) on %d text(s)", courseMode() ? "课题" : "the game's", have ? now : -1.f, n);
+}
+
 static void keepOn() {
     static bool registered = false;
     if (!registered) {
@@ -221,9 +268,9 @@ static void hk_PBC_Start(Obj* self, const MethodInfo* m) {
     wide(t);
     keepOn();
     bool result = K.LOC && findObjectOfType(K.LOC);
-    if (!result || g_known < 0) {
+    if (!result || g_known[modeIdx()] < 0) {
         showRks(t, now);
-        g_known = now;
+        g_known[modeIdx()] = now;
         return;
     }
     // the result screen: from the RKS before this play, to whatever the game makes of it
@@ -232,7 +279,7 @@ static void hk_PBC_Start(Obj* self, const MethodInfo* m) {
     g_pill.clear();
     g_pillText.clear();
     g_text.set(t);
-    g_from = g_known;
+    g_from = g_known[modeIdx()];
     showRks(t, g_from);
     g_watch = 0;
     onEveryFrame(rksFrame);

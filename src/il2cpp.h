@@ -34,6 +34,7 @@ namespace il2cpp {
 #undef PM_API
 
 bool resolveApi();
+void* optionalApi(const char* name);  // an il2cpp export that may be missing (diagnostics)
 bool ready();  // VM initialised and Assembly-CSharp loaded
 
 Il2CppClass* findClass(const char* ns, const char* name);

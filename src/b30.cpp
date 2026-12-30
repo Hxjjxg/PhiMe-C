@@ -9,6 +9,7 @@
 using namespace il2cpp;
 using namespace unity;
 
+static const int C_COURSE = 0xFF993D;  // rks.cpp kCourse (1, 0.6, 0.24)
 static const int C_CLAY = 0xD97757, C_IVORY = 0xFAF9F5, C_LINE = 0xE8E6DC, C_TEXT = 0x141413, C_MUTED = 0x87867F,
                  C_BODY = 0x3D3D3A;
 
@@ -30,6 +31,7 @@ static int g_n = 0, g_cap = 0;
 static int g_best[40], g_nBest = 0;  // indices by single RKS, best first (27 + the next few)
 static int g_phi[3], g_nPhi = 0;     // APs, highest constant first
 static float g_sum27 = 0, g_sumPhi = 0, g_rks = 0, g_gameRks = -1;
+static bool g_course = false;  // 课题 B30: the course records (course.cpp) instead of the save's
 
 static Obj* gameInfo() {
     FieldInfo* f = K.GI ? il2cpp_class_get_field_from_name(K.GI, "_main") : nullptr;
@@ -90,14 +92,26 @@ static bool gather() {
         if (!id || !d || strcmp(il2cpp_class_get_name(il2cpp_object_get_class(d)), "Single[]")) continue;
         float* diffs = (float*)arrayData((Il2CppArray*)d);
         int nd = (int)((Il2CppArray*)d)->max_length;
+        char sid[160];
+        if (g_course && utf8(id, sid, sizeof sid) <= 0) continue;
         for (int l = 0; l < nl && l < nd; l++) {
             if (!lv[l] || !(diffs[l] > 0)) continue;
-            void* args[2] = {id, lv[l]};
-            bool rok = false;
-            Obj* rec = invokeObj(K.getRec, gi, args, &rok);
-            if (!rok || !rec) continue;
-            int sc = fld<int>(rec, K.recS);
-            float a = fld<float>(rec, K.recA);
+            int sc;
+            float a;
+            bool fc;
+            if (g_course) {
+                char lname[16];
+                if (diffs[l] > 100 || utf8((Il2CppString*)lv[l], lname, sizeof lname) <= 0) continue;  // > 100: no chart
+                if (!courseRecGet(sid, lname, &sc, &a, &fc)) continue;
+            } else {
+                void* args[2] = {id, lv[l]};
+                bool rok = false;
+                Obj* rec = invokeObj(K.getRec, gi, args, &rok);
+                if (!rok || !rec) continue;
+                sc = fld<int>(rec, K.recS);
+                a = fld<float>(rec, K.recA);
+                fc = K.recCBool ? fld<bool>(rec, K.recC) : fld<int>(rec, K.recC) != 0;
+            }
             if (sc <= 0 && a <= 0) continue;
             recs++;
             if (g_n == g_cap) {
@@ -119,7 +133,7 @@ static bool gather() {
             c.k = diffs[l];
             c.s = sc;
             c.a = a > 100 ? 100 : a;
-            c.fc = K.recCBool ? fld<bool>(rec, K.recC) : fld<int>(rec, K.recC) != 0;
+            c.fc = fc;
             c.rks = chartRks(c.k, c.a);
         }
     }
@@ -146,10 +160,74 @@ static bool gather() {
     for (int i = 0; i < g_nBest && i < 27; i++) g_sum27 += g_ch[g_best[i]].rks;
     for (int i = 0; i < g_nPhi; i++) g_sumPhi += g_ch[g_phi[i]].k;
     g_rks = (g_sum27 + g_sumPhi) / 30;
-    if (K.getRks) g_gameRks = callm<float>(K.getRks, gi);
-    LOG("b30: %d songs, %d played charts, %d APs counted; RKS %.4f (best 27 %.3f + phi %.3f), game says %.4f", ns, recs,
-        g_nPhi, g_rks, g_sum27, g_sumPhi, g_gameRks);
+    if (K.getRks && !g_course) g_gameRks = callm<float>(K.getRks, gi);
+    LOG("b30%s: %d songs, %d played charts, %d APs counted; RKS %.4f (best 27 %.3f + phi %.3f), game says %.4f",
+        g_course ? " (课题)" : "", ns, recs, g_nPhi, g_rks, g_sum27, g_sumPhi, g_gameRks);
     return true;
+}
+
+// 课题 RKS: the same rule over the course records (course.cpp, PhiMeMod.course.<id>.<level>: course scoring, so an
+// AP is 1000000 there too). -1 if the song list cannot be read. ~1000 PlayerPrefs reads: rks.cpp caches it.
+float b30CourseRks(int* charts) {
+    if (charts) *charts = 0;
+    Obj* gi = gameInfo();
+    Obj* base = gi && K.giSong >= 0 ? fld<Obj*>(gi, K.giSong) : nullptr;
+    if (!base || !K.allSongs || K.songId < 0 || K.songLevels < 0 || K.songDiff < 0) return -1;
+    bool ok = false;
+    Obj* list = invokeObj(K.allSongs, base, nullptr, &ok);
+    void** songs;
+    int ns = ok ? seq(list, &songs) : 0;
+    if (!ns) return -1;
+    float best[27];
+    int nBest = 0;
+    float phi[3];
+    int nPhi = 0, n = 0;
+    for (int i = 0; i < ns; i++) {
+        Obj* s = (Obj*)songs[i];
+        if (!s) continue;
+        Il2CppString* id = fld<Il2CppString*>(s, K.songId);
+        void** lv;
+        int nl = seq(fld<Obj*>(s, K.songLevels), &lv);
+        Obj* d = fld<Obj*>(s, K.songDiff);
+        if (!id || !d || strcmp(il2cpp_class_get_name(il2cpp_object_get_class(d)), "Single[]")) continue;
+        float* diffs = (float*)arrayData((Il2CppArray*)d);
+        int nd = (int)((Il2CppArray*)d)->max_length;
+        char sid[160];
+        if (utf8(id, sid, sizeof sid) <= 0) continue;
+        for (int l = 0; l < nl && l < nd; l++) {
+            float k = diffs[l];
+            if (!lv[l] || !(k > 0) || k > 100) continue;  // (> 100: a custom slot without a chart)
+            char lname[16];
+            if (utf8((Il2CppString*)lv[l], lname, sizeof lname) <= 0) continue;
+            int sc;
+            float a;
+            bool fc;
+            if (!courseRecGet(sid, lname, &sc, &a, &fc)) continue;
+            n++;
+            float r = chartRks(k, a > 100 ? 100 : a);
+            if (r > 0) {  // keep the 27 best, highest first
+                int p = nBest < 27 ? nBest++ : 27;
+                while (p > 0 && best[p - 1] < r) {
+                    if (p < 27) best[p] = best[p - 1];
+                    p--;
+                }
+                if (p < 27) best[p] = r;
+            }
+            if (sc >= 1000000) {  // the 3 hardest APs
+                int p = nPhi < 3 ? nPhi++ : 3;
+                while (p > 0 && phi[p - 1] < k) {
+                    if (p < 3) phi[p] = phi[p - 1];
+                    p--;
+                }
+                if (p < 3) phi[p] = k;
+            }
+        }
+    }
+    float sum = 0;
+    for (int i = 0; i < nBest; i++) sum += best[i];
+    for (int i = 0; i < nPhi; i++) sum += phi[i];
+    if (charts) *charts = n;
+    return sum / 30;
 }
 
 // The accuracy this chart needs for the 2-decimal RKS to go up by 0.01; 0 = not possible below 100 % (or already AP)
@@ -267,8 +345,9 @@ static void b30Frame(void*) {
     }
 }
 
-void b30Open() {
+static void openPage(bool course) {
     closePage(nullptr);
+    g_course = course;
     if (!K.ok || !gather()) {
         saveMessage(T("B30 成绩", "Best 30"), T("读不到存档里的成绩（日志里有详细原因）。", "Could not read the records (see the log)."));
         return;
@@ -297,10 +376,12 @@ void b30Open() {
 
     // header: title, RKS (ours + the game's), 完成
     const float pad = 44, top = g_cardH / 2;
-    text(card, T("B30 成绩", "Best 30"), 34, rgb(C_TEXT), MiddleLeft, true, Vec2{0, 0.5f}, Vec2{0, 0.5f},
-         Vec2{pad, top - 50}, Vec2{400, 48});
-    text(card, T("Best 27 + Phi 3，按本机存档计算（云端的成绩请先同步）", "Best 27 + Phi 3 from this device's save (sync first for cloud records)"), 19,
-         rgb(C_MUTED), MiddleLeft, false, Vec2{0, 0.5f}, Vec2{0, 0.5f}, Vec2{pad, top - 88}, Vec2{900, 30});
+    text(card, course ? T("课题 B30", "Course Best 30") : T("B30 成绩", "Best 30"), 34, rgb(course ? C_COURSE : C_TEXT),
+         MiddleLeft, true, Vec2{0, 0.5f}, Vec2{0, 0.5f}, Vec2{pad, top - 50}, Vec2{400, 48});
+    text(card,
+         course ? T("Best 27 + Phi 3，按课题模式判定的记录计算", "Best 27 + Phi 3 from the course-mode records")
+                : T("Best 27 + Phi 3，按本机存档计算（云端的成绩请先同步）", "Best 27 + Phi 3 from this device's save (sync first for cloud records)"),
+         19, rgb(C_MUTED), MiddleLeft, false, Vec2{0, 0.5f}, Vec2{0, 0.5f}, Vec2{pad, top - 88}, Vec2{900, 30});
     Obj* done = image(card, "done", SPR_ROUND, rgb(C_CLAY), Vec2{1, 0.5f}, Vec2{-pad - 70, top - 64}, Vec2{140, 56}, 14,
                       true);
     text(rt(done), T("完成", "Done"), 23, rgb(0xFFFFFF), MiddleCenter, true, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f},
@@ -309,7 +390,7 @@ void b30Open() {
     char b[64];
     int r3 = (int)(g_rks * 1000 + 0.0001f);
     snprintf(b, sizeof b, "%d.%03d", r3 / 1000, r3 % 1000);
-    text(card, b, 46, rgb(C_CLAY), MiddleRight, true, Vec2{1, 0.5f}, Vec2{1, 0.5f}, Vec2{-pad - 170, top - 52},
+    text(card, b, 46, rgb(course ? C_COURSE : C_CLAY), MiddleRight, true, Vec2{1, 0.5f}, Vec2{1, 0.5f}, Vec2{-pad - 170, top - 52},
          Vec2{240, 56});
     text(card, "RKS", 19, rgb(C_MUTED), MiddleRight, true, Vec2{1, 0.5f}, Vec2{1, 0.5f}, Vec2{-pad - 418, top - 46},
          Vec2{80, 30});
@@ -364,7 +445,23 @@ void b30Open() {
     scrollAreaSetHeight(content, -y + 20);
     setScale(card, 0.97f);
     g_openT = 0;
-    LOG("b30: page opened");
+    LOG("b30: page opened (%s)", course ? "课题" : "常规");
+}
+
+// 查分 first asks which records: the save's (常规) or the course-mode ones (课题, orange like the 课题 RKS)
+static void openNormal() { openPage(false); }
+static void openCourse() { openPage(true); }
+void b30Open() {
+    SaveDialog d = {};
+    d.title = T("B30 查分", "Best 30");
+    d.body = T("要看哪一份成绩？\n\n常规：游戏存档里的成绩。\n课题：课题模式判定下打出的成绩（橙色）。",
+               "Which records?\n\nNormal: the game's save.\nCourse: the plays under course-mode judging (orange).");
+    d.ok = T("常规 B30", "Normal");
+    d.onOk = openNormal;
+    d.extra = T("课题 B30", "Course");
+    d.onExtra = openCourse;
+    d.cancel = T("取消", "Cancel");
+    saveDialog(d);
 }
 
 bool b30Install() {

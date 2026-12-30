@@ -19,7 +19,10 @@ extern PracticeSession g_prac;
 // practice.cpp
 void practicePreview(float t);   // editor: show the chart at time t (paused)
 void practiceStart();            // editor "开始练习": play [a, b]
-void practiceCancelEdit();       // editor "取消": back to the game's pause menu
+void practiceCancelEdit();       // editor "取消": reset to start of song and play
+void practiceResume();           // editor "继续": resume from paused position
+void practiceRestartLevel();     // editor "重开": reload Level scene
+bool practiceLeaveLevel();       // editor "退出": leave level via Pause logic
 void practiceSaveSettings();     // persist speed / loop / keepPitch
 void practiceAudioJump(float clip);  // the music was moved to clip time `clip` (resume replay)
 const char* practiceSongKey();       // the music's Addressables key ("" before the song is known)

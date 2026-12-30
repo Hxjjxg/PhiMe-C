@@ -28,7 +28,7 @@ static struct {
     Il2CppClass* ctlClass[4];
     int pcNow, pcJc, pcScore, pcPlaying, pcAas;
     int jcSorted;
-    int noteTime, noteJudged, noteFlick;
+    int noteTime, noteJudged, noteFlick, noteType;
     int dragJudged, holdJudged, holdSafe, holdMissed, holdOver;
     int scInts[8];  // _combo maxcombo perfect good bad miss early late
     int scFlags[2];  // isAllPerfect isFullCombo
@@ -43,18 +43,19 @@ enum { G_CRIT, G_PERFECT, G_GOOD, G_BAD, G_MISS };
 struct Play {
     int n = 0, cap = 0;
     float *time = nullptr, *off = nullptr, *brk = nullptr;
-    uint8_t *grade = nullptr, *hit = nullptr;
+    uint8_t *grade = nullptr, *hit = nullptr, *type = nullptr;
     uint32_t sum = 0;
     char key[128] = {0};
     bool alloc(int k) {
         if (k > cap) {
-            free(time), free(off), free(brk), free(grade), free(hit);
+            free(time), free(off), free(brk), free(grade), free(hit), free(type);
             time = (float*)malloc(sizeof(float) * k);
             off = (float*)malloc(sizeof(float) * k);
             brk = (float*)malloc(sizeof(float) * k);
             grade = (uint8_t*)malloc(k);
             hit = (uint8_t*)malloc(k);
-            cap = time && off && brk && grade && hit ? k : 0;
+            type = (uint8_t*)malloc(k);
+            cap = time && off && brk && grade && hit && type ? k : 0;
             if (!cap) return false;
         }
         n = k;
@@ -195,6 +196,7 @@ static bool setup(Obj* pc) {
             g_cur->brk[i] = -1;
             g_cur->grade[i] = G_MISS;
             g_cur->hit[i] = 0;
+            g_cur->type[i] = (uint8_t)(e[i] && X.noteType >= 0 ? fld<int>(e[i], X.noteType) : 0);
         }
         g_cur->sum = sum;
         g_cur->key[0] = 0;
@@ -224,7 +226,7 @@ void replayHit(Obj* ctl, float offset) {
     g_cur->hit[i] = 1;
     g_cur->off[i] = offset;
     int g = classify(offset);
-    if (kind == 2 && g == G_BAD) g = G_GOOD;  // HoldControl.Judge has no Bad: a late / early head is a Good
+    if (kind == 2 && g == G_BAD) return;  // HoldControl.Judge ignores heads at >= goodRange (they become Miss)
     g_cur->grade[i] = (uint8_t)g;
 }
 
@@ -239,11 +241,11 @@ static Obj* g_holds[kHoldMax];
 static int g_holdIdx[kHoldMax];
 static int g_holdN = 0;
 // drags near their time, not flagged yet while recording: DragControl.Judge reads the fingers itself, so a drag the
-// finger reaches in the frame of its time is flagged, scored Perfect and destroyed inside one update (1.5.35 saw only
-// the flags before the update and kept those drags as Misses). Their ChartNote (alive in the sorted list) is checked
-// after the update: judged there and not later than 0.1 s past its time = hit (the game's drag Miss comes only after that).
-static const int kDragMax = 256;
-static Obj* g_drags[kDragMax];
+// finger reaches in the frame of its time is flagged (DragControl.isJudged), scored Perfect and destroyed inside one
+// update (before the update its flag was still false). Note: ChartNote.isJudged can already be set by JudgeControl
+// on nearby taps, so we must NOT filter by !noteJudged and instead check DragControl.isJudged directly after the update.
+static const int kDragMax = 512;
+static Obj* g_dragCtl[kDragMax];
 static int g_dragIdx[kDragMax];
 static int g_dragN = 0;
 
@@ -254,6 +256,8 @@ static void shift(Obj* note, float t) {
     g_shiftN++;
     fld<float>(note, X.noteTime) = t;
 }
+
+static float g_scrubT = -1;  // the seek bar's time while a finger drags it (-1: not dragging)
 
 static void drive(Obj* num, float now) {
     Play& r = *g_last;
@@ -322,10 +326,10 @@ static void recordFlags(Obj* num, float now) {
                 r.hit[i] = 1;
                 r.grade[i] = G_CRIT;  // drags / flicks: always Perfect (counted as Critical)
             }
-            if (k == 1 && !on && !r.hit[i] && g_dragN < kDragMax && !fld<bool>(note, X.noteJudged)) {
+            if (k == 1 && !on && !r.hit[i] && g_dragN < kDragMax) {
                 float d = fld<float>(note, X.noteTime) - now;
-                if (d <= 0.12f && d >= -0.12f) {
-                    g_drags[g_dragN] = note;
+                if (d <= 0.15f && d >= -0.15f) {
+                    g_dragCtl[g_dragN] = c;
                     g_dragIdx[g_dragN++] = i;
                 }
             }
@@ -347,7 +351,10 @@ bool replayBeforeNotes(Obj* num, bool resumeReplay) {
     if (!g_ready && !setup(pc)) return g_level;
     if (resumeReplay) return g_level;  // the resume preview's own copies: not part of the play
     if (g_level) {
-        if (!g_mismatch) drive(num, now);
+        // only while the replay runs: a preview while the bar is dragged (or paused) puts the notes from the drag point
+        // on the field with the clock standing there, and driving them scored them again and again (combo went up with
+        // every drag back and forth). The score of the dragged point comes from the record instead (scoreAt).
+        if (!g_mismatch && g_scrubT < 0 && fld<bool>(pc, X.pcPlaying)) drive(num, now);
         return true;
     }
     recordFlags(num, now);
@@ -358,17 +365,15 @@ void replayAfterNotes(Obj* num) {
     for (int i = 0; i < g_shiftN; i++) fld<float>(g_shifted[i], X.noteTime) = g_shiftT[i];
     g_shiftN = 0;
     if (g_recording && g_ready && g_dragN) {
-        Obj* pc = fld<Obj*>(num, X.numPC);
-        float now = pc ? fld<float>(pc, X.pcNow) : 0;
         for (int j = 0; j < g_dragN; j++) {
             int i = g_dragIdx[j];
-            Obj* note = g_drags[j];
-            if (g_cur->hit[i] || !fld<bool>(note, X.noteJudged) || fld<float>(note, X.noteTime) - now < -0.1f) continue;
+            if (g_cur->hit[i] || !fld<bool>(g_dragCtl[j], X.dragJudged)) continue;
             g_cur->hit[i] = 1;
             g_cur->grade[i] = G_CRIT;
             g_dragCaught++;
         }
     }
+    for (int j = 0; j < g_dragN; j++) g_dragCtl[j] = nullptr;
     g_dragN = 0;
     if (g_recording && g_ready && g_holdN) {
         Obj* pc = fld<Obj*>(num, X.numPC);
@@ -401,9 +406,30 @@ static void onReplayBtn(void*) {
     g_btnRoot.clear();
 }
 
+// The game's collectible / data bar (LevelOverControl.collectedTip = Canvas/Canvas/collection, 620x84, anchored at
+// the bottom centre, slid in from x 2500 by the result Animator) sat right under the 回放 pill: its anchor and pivot
+// go to the bottom left (the Animator moves only the anchored position, which then ends at the left edge + 40).
+static Handle g_resultLoc;  // the result screen now shown (its bar is put left again every frame: an animation
+                            // that also wrote the anchors would undo it once)
+static void collectionToLeft(Obj* loc) {
+    static Il2CppClass* LOC = findClass("", "LevelOverControl");
+    static int off = LOC ? fieldOffset(LOC, "collectedTip") : -1;
+    Obj* go = alive(loc) && off >= 0 ? fld<Obj*>(loc, off) : nullptr;
+    Obj* r = alive(go) ? rt(go) : nullptr;
+    if (!alive(r)) {
+        PM_ONCE("replay: result screen: no collectedTip to move");
+        return;
+    }
+    setAnchorPivot(r, Vec2{0, 0}, Vec2{-40.f / 620.f, 0.5f});
+    PM_ONCE("replay: result screen: the collectible / data bar moved to the bottom left");
+}
+
 void replayResultStart(Obj* loc) {
     g_sticky = false;
     g_fresh = false;
+    g_resultLoc.set(loc);
+    collectionToLeft(loc);
+    onEveryFrame(replayFrame);  // (keeps the bar left while this screen is up)
     if (g_recording && g_ready && g_cur->n > 0) {
         Play* t = g_last;
         g_last = g_cur;
@@ -417,6 +443,23 @@ void replayResultStart(Obj* loc) {
         }
         LOG("replay: play kept: %d notes, Critical %d Perfect %d Good %d Bad %d Miss %d (%d holds broke, %d drags hit "
             "inside an update)", g_last->n, c[0], c[1], c[2], c[3], c[4], brk, g_dragCaught);
+        if (c[G_MISS] > 0) {
+            int mt[6] = {0, 0, 0, 0, 0, 0};
+            char first[160] = {0};
+            int pos = 0, shown = 0;
+            for (int i = 0; i < g_last->n; i++) {
+                if (g_last->grade[i] != G_MISS) continue;
+                int t = g_last->type[i];
+                mt[t >= 1 && t <= 4 ? t : 5]++;
+                if (shown < 6 && pos < (int)sizeof(first) - 24) {
+                    pos += snprintf(first + pos, sizeof(first) - pos, "%s#%d(t%d@%.2f%s)",
+                                    shown ? " " : "", i, t, g_last->time[i], g_last->brk[i] >= 0 ? ",brk" : "");
+                    shown++;
+                }
+            }
+            LOG("replay: missed by type (1=tap 2=drag 3=hold 4=flick): tap %d drag %d hold %d flick %d other %d [%s]",
+                mt[1], mt[2], mt[3], mt[4], mt[5], first);
+        }
     }
     g_recording = false;
     g_level = false;
@@ -454,7 +497,6 @@ static int g_finger = -1;
 static int g_downOn = 0;  // 0 nothing, 1 bar, 2 play, 3.. speed buttons, -1 outside (toggle)
 static Vec2 g_downPos;
 static bool g_scrubWasPlaying = false;
-static float g_scrubT = -1;
 
 static const float kPanelH = 132, kRow1 = 30, kRow2 = -32, kPlayW = 116, kSpdW = 78, kSpdGap = 8;
 static float playX() { return -g_panelW / 2 + 24 + kPlayW / 2; }
@@ -512,12 +554,45 @@ static void paintSpeeds() {
     }
 }
 
+// '<' in the top left (where the game's pause button was): leaves the replay. The game's pause button is hidden and
+// not checked in a replay (its menu's 继续 / 重开 mean nothing here, and it could not be pressed while paused).
+static bool g_leavingReplay = false;
+static void onBack(void*) {
+    if (g_leavingReplay) return;
+    g_leavingReplay = true;
+    LOG("replay: < tapped, leaving the replay");
+    practiceReplayPlay(false);
+    if (!practiceLeaveLevel()) g_leavingReplay = false;
+}
+static Handle g_gamePause;
+static void hideGamePause() {
+    Obj* go = (Obj*)g_gamePause.get();
+    if (!alive(go)) {
+        static Il2CppClass* UIC = findClass("", "LevelUICont");
+        static int off = UIC ? fieldOffset(UIC, "pause") : -1;
+        Obj* ui = UIC && off >= 0 ? findObjectOfType(UIC) : nullptr;
+        go = alive(ui) ? fld<Obj*>(ui, off) : nullptr;
+        if (!alive(go)) return;
+        g_gamePause.set(go);
+        LOG("replay: the game's pause button hidden, '<' leaves the replay");
+    }
+    if (activeSelf(go)) setActive(go, false);
+}
+
 static void buildUi() {
     Obj* root = overlayCanvas("PhiMeReplay", 30400);
     g_ui.set(root);
     float H = canvasH();
     Vec2 ss = screenSize();
     g_wc = ss.y > 0 ? H * ss.x / ss.y : H * 1.5f;
+    g_leavingReplay = false;
+    {
+        Vec2 at{-g_wc / 2 + 72, H / 2 - 72};
+        Obj* hit = image(root, "backBtn", SPR_SOLID, Color{1, 1, 1, 0}, Vec2{0.5f, 0.5f}, at, Vec2{132, 132}, 0, true);
+        practiceBackIcon(rt(hit), Vec2{0, 0}, 60);
+        ensureEventSystem();
+        onClick(gameObject(hit), hit, onBack, nullptr);
+    }
     g_panelW = g_wc - 96 > 1640 ? 1640 : g_wc - 96;
     g_trackW = g_panelW - 64;
     g_y0 = -H / 2 + 24 + kPanelH / 2;
@@ -561,6 +636,7 @@ static void buildUi() {
 }
 
 static void uiClear() {
+    g_gamePause.clear();
     g_ui.clear(), g_group.clear(), g_playLbl.clear(), g_time.clear(), g_fill.clear(), g_knob.clear(), g_marks.clear();
     for (int i = 0; i < 5; i++) g_spdFill[i].clear(), g_spdLbl[i].clear();
     pixelsFree(g_markPx);
@@ -651,6 +727,7 @@ static void touchTick(Obj* pc, bool playing) {
                 if (playing) practiceReplayPlay(false);
                 g_scrubT = trackFrac(p.x) * g_prac.songLen;
                 practicePreview(g_scrubT);
+                scoreAt(pc, g_scrubT);  // the play's real score at the dragged point, every preview
             }
             continue;
         }
@@ -661,6 +738,7 @@ static void touchTick(Obj* pc, bool playing) {
                 if (s < g_scrubT - 0.01f || s > g_scrubT + 0.01f) {
                     g_scrubT = s;
                     practicePreview(s);
+                    scoreAt(pc, s);
                 }
             }
             continue;
@@ -701,6 +779,11 @@ static void replayFrame(void*) {
     int f = frameCount();
     if (f == lastFrame) return;
     lastFrame = f;
+    Obj* rl = (Obj*)g_resultLoc.get();
+    if (rl) {
+        if (alive(rl)) collectionToLeft(rl);
+        else g_resultLoc.clear();
+    }
     Obj* pc = (Obj*)g_pcH.get();
     if (!g_level || !alive(pc)) {
         if (g_ui.h) uiClear();
@@ -711,6 +794,7 @@ static void replayFrame(void*) {
         if (g_prac.songLen < 1 || !g_ready) return;  // the song's length and the chart first
         buildUi();
     }
+    hideGamePause();
     bool playing = fld<bool>(pc, X.pcPlaying);
     touchTick(pc, playing);
     playing = fld<bool>(pc, X.pcPlaying);
@@ -783,6 +867,7 @@ bool replayInstall() {
     X.noteTime = fieldOffset(Note, "realTime");
     X.noteJudged = fieldOffset(Note, "isJudged");
     X.noteFlick = fieldOffset(Note, "isJudgedForFlick");
+    X.noteType = fieldOffset(Note, "type");
     X.dragJudged = X.ctlClass[1] ? fieldOffset(X.ctlClass[1], "isJudged") : -1;
     X.holdJudged = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "judged") : -1;
     X.holdSafe = X.ctlClass[2] ? fieldOffset(X.ctlClass[2], "_safeFrame") : -1;

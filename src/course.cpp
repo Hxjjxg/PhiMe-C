@@ -106,6 +106,7 @@ static void recSave(const char* song, const char* level, const Rec& r) {
     snprintf(v, sizeof v, "%d %d %d", r.s, (int)(r.a * 10000 + 0.5f), r.c ? 1 : 0);
     prefSetStringRaw(k, v);
     prefSave();
+    rksCourseChanged();
 }
 
 // for the PhiMe save file (savedata.cpp / details.cpp)
@@ -127,6 +128,7 @@ void courseRecMerge(const char* id, const char* lv, int s, float a, bool c) {
     recKey(k, sizeof k, id, lv);
     snprintf(v, sizeof v, "%d %d %d", r.s, (int)(r.a * 10000 + 0.5f), r.c ? 1 : 0);
     prefSetStringRaw(k, v);
+    rksCourseChanged();
 }
 
 // ---- level ----
@@ -159,8 +161,70 @@ void courseLevelStart(Obj* pc) {
 
 static void setStatic(FieldInfo* f, float v) { il2cpp_field_static_set_value(f, &v); }
 
+// ---- the level's music start (every level) ----
+// ProgressControl.Update: at _startTime - 1 it sets _playPrepared and calls AddressableAudioSource.PlayScheduled(1),
+// which reads AudioSource.clip.length and starts the SetPlayFlag coroutine; nowTime only runs once playFlag is on.
+// With the clip not attached yet (a custom song's first load: _startTime is only 1.5 s after the level opens)
+// PlayScheduled throws, _playPrepared stays on and the level stands at -3 s for good - the progress bar parked,
+// the pause button dead (1.6.68 log: "start 1.52, isPlaying 1, prepared 1, nowTime -3.00", playFlag off).
+// So: while the clip is not ready the start waits, and a start that never got its playFlag is asked for again.
+static struct {
+    int isPlaying = -1, prepared = -1, start = -1, aas = -1, aasLoaded = -1, aasPlayFlag = -1, aasSrc = -1;
+    const MethodInfo* srcClip = nullptr;
+} MW;
+static Obj* g_mwPc = nullptr;
+static float g_mwRetryAt = 0;
+static int g_mwRetries = 0, g_mwHeld = 0;
+static bool g_mwStarted = false;
+static bool clipReady(Obj* aas) {
+    if (!alive(aas)) return false;
+    if (MW.aasLoaded >= 0 && !fld<bool>(aas, MW.aasLoaded)) return false;
+    Obj* src = MW.aasSrc >= 0 ? fld<Obj*>(aas, MW.aasSrc) : nullptr;
+    if (!alive(src)) return false;
+    return !MW.srcClip || alive(callm<Obj*>(MW.srcClip, src));
+}
+static void musicBefore(Obj* pc) {
+    if (MW.prepared < 0 || MW.start < 0 || MW.aas < 0 || MW.isPlaying < 0) return;
+    static float last = 0;
+    float now = timeSinceLevelLoad();
+    if (pc != g_mwPc || now < last - 0.5f)  // another level (a retry may get the same address: its clock restarts)
+        g_mwPc = pc, g_mwRetries = 0, g_mwHeld = 0, g_mwRetryAt = 0, g_mwStarted = false;
+    last = now;
+    if (g_mwStarted || !fld<bool>(pc, MW.isPlaying) || fld<bool>(pc, MW.prepared)) return;
+    float& st = fld<float>(pc, MW.start);
+    if (st + 1 > -1e-3f && st + 1 < 1e-3f) return;  // -1: not counted down yet
+    if (now < st - 1.f || clipReady(fld<Obj*>(pc, MW.aas))) return;
+    st = now + 1.05f;  // PlayScheduled waits for the clip
+    if (g_mwHeld++ == 0) LOG("level: music clip not attached at %.2f s, its start waits for it", now);
+}
+static void musicAfter(Obj* pc) {
+    if (MW.prepared < 0 || MW.aasPlayFlag < 0 || MW.aas < 0 || pc != g_mwPc) return;
+    if (g_mwHeld > 0 && fld<bool>(pc, MW.prepared)) {
+        LOG("level: music clip attached, PlayScheduled at %.2f s (held %d frames)", timeSinceLevelLoad(), g_mwHeld);
+        g_mwHeld = -1000000;  // logged once
+    }
+    if (!fld<bool>(pc, MW.isPlaying) || !fld<bool>(pc, MW.prepared)) return;
+    Obj* aas = fld<Obj*>(pc, MW.aas);
+    if (!alive(aas) || g_mwStarted) return;
+    if (fld<bool>(aas, MW.aasPlayFlag)) {  // started: from now on the music is the game's (Stop at the end
+        g_mwStarted = true;                // also clears playFlag)
+        if (g_mwRetries) LOG("level: the music runs after %d new start(s)", g_mwRetries);
+        return;
+    }
+    float now = timeSinceLevelLoad(), st = fld<float>(pc, MW.start);
+    // PlayScheduled at st - 1, playFlag ~1 s later: 1.5 s past st it is lost
+    if (now < st + 1.5f || now < g_mwRetryAt || g_mwRetries >= 5 || !clipReady(aas)) return;
+    g_mwRetries++;
+    g_mwRetryAt = now + 2.5f;
+    fld<bool>(pc, MW.prepared) = false;  // the next Update calls PlayScheduled again
+    LOG("level: the music never started (start %.2f s, now %.2f s, playFlag off): scheduled again (%d)", st, now,
+        g_mwRetries);
+}
+
 static void hk_PC_Update(Obj* self, const MethodInfo* m) {
+    musicBefore(self);
     orig_PC_Update(self, m);
+    musicAfter(self);
     if (!g_levelCourse || courseClean()) return;
     if (K.pcChallenge >= 0 && fld<bool>(self, K.pcChallenge)) {  // the game's own challenge: hands off
         g_levelCourse = false;
@@ -485,6 +549,18 @@ bool courseInstall() {
     K.lsiId = LSI && isType(LSI, "songsId", IL2CPP_TYPE_STRING) ? fieldOffset(LSI, "songsId") : -1;
     K.lsiLevel = LSI && isType(LSI, "songsLevel", IL2CPP_TYPE_STRING) ? fieldOffset(LSI, "songsLevel") : -1;
     if (K.lsiLevel < 0) LOG("course: LevelStartInfo.songsLevel is not a string, course records off");
+
+    Il2CppClass* AAS = findClass("", "AddressableAudioSource");
+    Il2CppClass* ASrc = findClass("UnityEngine", "AudioSource");
+    MW.isPlaying = fieldOffset(PC, "isPlaying");
+    MW.prepared = fieldOffset(PC, "_playPrepared");
+    MW.start = fieldOffset(PC, "_startTime");
+    MW.aas = fieldOffset(PC, "audioSource");
+    MW.aasLoaded = AAS ? fieldOffset(AAS, "loadOver") : -1;
+    MW.aasPlayFlag = AAS ? fieldOffset(AAS, "playFlag") : -1;
+    MW.aasSrc = AAS ? fieldOffset(AAS, "audioSource") : -1;
+    MW.srcClip = ASrc ? findMethod(ASrc, "get_clip", 0) : nullptr;
+    LOG("level: music start watch %s", MW.prepared >= 0 && MW.aasPlayFlag >= 0 && MW.aasSrc >= 0 ? "on" : "OFF");
 
     orig_PC_Update = (VoidFn)hookMethod(findMethod(PC, "Update", 0), (void*)hk_PC_Update);
     K.ok = orig_PC_Update != nullptr;

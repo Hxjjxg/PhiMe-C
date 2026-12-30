@@ -19,10 +19,18 @@ enum {
 uint64_t perfNow();                     // ns, monotonic
 void perfAdd(int slot, uint64_t ns);    // main thread
 void perfFrame();                       // once per frame (unity.cpp frameDispatch)
+long long perfHeapUsed();                 // managed heap in use (bytes; 0 if unknown)
+void perfAlloc(int slot, long long usedBefore);  // heap growth since usedBefore, booked to slot
 
 struct PerfScope {
     int slot;
     uint64_t t0;
     explicit PerfScope(int s) : slot(s), t0(perfNow()) {}
     ~PerfScope() { perfAdd(slot, perfNow() - t0); }
+};
+struct PerfAllocScope {  // (only where the heap growth of a part is worth knowing: game notes, callbacks)
+    int slot;
+    long long u0;
+    explicit PerfAllocScope(int s) : slot(s), u0(perfHeapUsed()) {}
+    ~PerfAllocScope() { perfAlloc(slot, u0); }
 };

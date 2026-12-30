@@ -12,13 +12,17 @@ using namespace unity;
 static const int C_CLAY = 0xD97757, C_IVORY = 0xFAF9F5, C_LINE = 0xE8E6DC, C_TEXT = 0x141413, C_MUTED = 0x87867F,
                  C_TRACK = 0xEDEBE3, C_TRACK_OFF = 0xE3E1D7;
 
-static const float kSheetH = 540, kMargin = 24, kTimelineH = 96, kMinSpan = 1.0f;
+// rows from the sheet top (1.5.42: the sheet is lower so the 3 pause buttons sit at the screen centre, as the
+// game's own pause menu)
+static const float kSheetH = 464, kMargin = 14, kTimelineH = 88, kMinSpan = 1.0f;
+static const float kRowHead = 40, kRowTl = 122, kRowSp = 230, kRowFl = 318, kRowAct = 414;
 static const int kTicks = 9;
 
 static Handle g_root, g_dim, g_sel, g_hA, g_hB, g_readout, g_speedFill, g_speedKnob, g_speedText;
 static Handle g_flowFill, g_flowKnob, g_flowText, g_flowMark;
 static Handle g_tick[kTicks], g_tickLbl[kTicks];
 static Handle g_loopTrack, g_loopKnob, g_pitchTrack, g_pitchKnob;
+static Pixels g_iconPx[3];  // 退出 / 重开 / 继续 center pause-action icons
 static float g_S = 1700, g_TW = 1620, g_SW = 800;  // sheet width, timeline width, speed slider width
 static float g_vs = 0, g_ve = 1;                    // visible window (seconds)
 static bool g_open = false;
@@ -37,10 +41,10 @@ static float canvasW() {
 }
 static float sheetTop() { return -canvasH() / 2 + kMargin + kSheetH; }
 static float tlLeft() { return -g_S / 2 + 40; }
-static float tlY() { return sheetTop() - 140; }
+static float tlY() { return sheetTop() - kRowTl; }
 static float spLeft() { return -g_S / 2 + 230; }
-static float spY() { return sheetTop() - 270; }
-static float flY() { return sheetTop() - 370; }
+static float spY() { return sheetTop() - kRowSp; }
+static float flY() { return sheetTop() - kRowFl; }
 static Vec2 toCanvas(Vec2 px) { return screenToCanvas(px); }
 static float xAt(float t) { return (t - g_vs) / (g_ve - g_vs) * g_TW; }  // timeline-local x
 static float timeAt(float localX) { return g_vs + localX / g_TW * (g_ve - g_vs); }
@@ -204,9 +208,9 @@ static void paintTimeline() {
 }
 
 // ---------- see-through while dragging an end point ----------
-// 0 = normal, 1 = dragging: backdrop fades out completely, the sheet fades out, and only the timeline stays
-// faintly visible. Eased every frame so it fades instead of popping.
-static Handle g_sheetGroup, g_timelineGroup;
+// 0 = normal, 1 = dragging: backdrop fades out completely, the sheet and center pause buttons fade out
+// to 100% transparent, and only the timeline stays faintly visible. Eased every frame so it fades instead of popping.
+static Handle g_sheetGroup, g_timelineGroup, g_centerGroup;
 static float g_fade = 0, g_fadeTarget = 0;
 static void setDimClear(bool clear) { g_fadeTarget = clear ? 1.f : 0.f; }
 static void fadeTick(float dt) {
@@ -218,6 +222,7 @@ static void fadeTick(float dt) {
     Obj* d = (Obj*)g_dim.get();
     if (alive(d)) setColor(d, Color{0.08f, 0.07f, 0.06f, 0.42f * (1 - g_fade)});
     setGroupAlpha((Obj*)g_sheetGroup.get(), 1 - g_fade);
+    setGroupAlpha((Obj*)g_centerGroup.get(), 1 - g_fade);
     setGroupAlpha((Obj*)g_timelineGroup.get(), 1 - 0.68f * g_fade);  // ~1/3 left: just enough to aim
 }
 
@@ -228,11 +233,11 @@ struct Tap {
     void* user;
     Handle vis;
 };
-static Tap g_taps[12];
+static Tap g_taps[16];
 static int g_tapN = 0, g_tapDown = -1;
 
 static void addTap(Obj* vis, Vec2 centre, Vec2 size, NativeCallback cb, void* user) {
-    if (g_tapN >= 12) return;
+    if (g_tapN >= 16) return;
     Tap& t = g_taps[g_tapN++];
     t.c = centre;
     t.s = size;
@@ -295,6 +300,102 @@ static void onStart(void*) {
     practiceStart();
 }
 static void onCancel(void*) { practiceCancelEdit(); }
+static void onExit(void*) {
+    practiceSaveSettings();
+    editorClose();
+    // (1.6.61 log: the leave found nothing and the level sat paused with no editor and no menu: never leave it so)
+    if (!practiceLeaveLevel()) practicePauseToLeave();
+}
+static void onRestart(void*) {  // 重开 = the section again from A (1.5.42; the level is not loaded again)
+    practiceSaveSettings();
+    LOG("practice: 重开 -> the section from %.2f", g_prac.a);
+    practiceStart();
+}
+static void onResume(void*) {
+    practiceSaveSettings();
+    practiceResume();
+}
+
+// ---------- SDF icons for the 3 center pause buttons (0 = < exit, 1 = circular arrow restart, 2 = ▷ resume) ----------
+static float distSeg(float px, float py, float ax, float ay, float bx, float by) {
+    float vx = bx - ax, vy = by - ay, wx = px - ax, wy = py - ay;
+    float vv = vx * vx + vy * vy;
+    float t = vv > 1e-6f ? clampf((wx * vx + wy * vy) / vv, 0, 1) : 0;
+    float dx = wx - vx * t, dy = wy - vy * t;
+    return __builtin_sqrtf(dx * dx + dy * dy);
+}
+static float distTriFilled(float px, float py, float x0, float y0, float x1, float y1, float x2, float y2) {
+    float d = distSeg(px, py, x0, y0, x1, y1);
+    float d1 = distSeg(px, py, x1, y1, x2, y2);
+    float d2 = distSeg(px, py, x2, y2, x0, y0);
+    if (d1 < d) d = d1;
+    if (d2 < d) d = d2;
+    float c0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
+    float c1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+    float c2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2);
+    bool in = (c0 >= 0 && c1 >= 0 && c2 >= 0) || (c0 <= 0 && c1 <= 0 && c2 <= 0);
+    return in ? -d : d;
+}
+static void renderPauseIcon(Pixels& px, int kind, int sz) {
+    uint8_t* buf = pixelsBegin(px, sz, sz);
+    if (!buf) return;
+    float aa = 2.8f / sz;  // ~1.4 px anti-alias half-width in [-1, 1] space
+    for (int y = 0; y < sz; y++) {
+        float v = ((y + 0.5f) / sz) * 2.f - 1.f;
+        for (int x = 0; x < sz; x++) {
+            float u = ((x + 0.5f) / sz) * 2.f - 1.f;
+            // (1.5.43: one stroke width, round ends, all three about as tall; drawn and checked as a preview first)
+            const float hw = 0.085f;  // stroke half width
+            float d = 1.f;
+            if (kind == 0) {  // '<'
+                float d0 = distSeg(u, v, 0.16f, 0.50f, -0.30f, 0.0f);
+                float d1 = distSeg(u, v, -0.30f, 0.0f, 0.16f, -0.50f);
+                d = (d0 < d1 ? d0 : d1) - hw;
+            } else if (kind == 1) {  // ring open from 28 to 76 degrees, arrow head at the 76 end, clockwise
+                const float R = 0.46f, c0 = 0.88295f, s0 = 0.46947f, c1 = 0.24192f, s1 = 0.97030f;
+                bool inGap = c0 * v - s0 * u > 0 && u * s1 - v * c1 > 0;  // between the two arc ends
+                float r = __builtin_sqrtf(u * u + v * v);
+                if (inGap) {
+                    float ax = u - R * c0, ay = v - R * s0, bx = u - R * c1, by = v - R * s1;
+                    float da = __builtin_sqrtf(ax * ax + ay * ay), db = __builtin_sqrtf(bx * bx + by * by);
+                    d = (da < db ? da : db) - hw;
+                } else {
+                    d = __builtin_fabsf(r - R) - hw;
+                }
+                float ex = R * c1, ey = R * s1, tx = s1, ty = -c1, nx = c1, ny = s1;  // clockwise tangent, normal
+                const float L = 0.30f, Wd = 0.21f;
+                float dTri = distTriFilled(u, v, ex + tx * L * 0.8f, ey + ty * L * 0.8f,
+                                           ex - tx * L * 0.2f + nx * Wd, ey - ty * L * 0.2f + ny * Wd,
+                                           ex - tx * L * 0.2f - nx * Wd, ey - ty * L * 0.2f - ny * Wd) - 0.02f;
+                if (dTri < d) d = dTri;
+            } else {  // '▷' outline, its optical centre at 0
+                float d0 = distSeg(u, v, -0.34f, 0.48f, -0.34f, -0.48f);
+                float d1 = distSeg(u, v, -0.34f, -0.48f, 0.46f, 0.0f);
+                float d2 = distSeg(u, v, 0.46f, 0.0f, -0.34f, 0.48f);
+                d = d0 < d1 ? d0 : d1;
+                if (d2 < d) d = d2;
+                d -= hw;
+            }
+            float cov = clampf(0.5f - d / aa, 0.f, 1.f);
+            int idx = (y * sz + x) * 4;
+            buf[idx + 0] = 250;
+            buf[idx + 1] = 249;
+            buf[idx + 2] = 245;
+            buf[idx + 3] = (uint8_t)(cov * 255.f + 0.5f);
+        }
+    }
+}
+
+// the same '<' as practice's 退出, for the replay level's own back button (replay.cpp)
+Obj* practiceBackIcon(Obj* parent, Vec2 pos, float size) {
+    static Pixels px;
+    Obj* raw = rawImage(parent, "backIcon", Vec2{0.5f, 0.5f}, pos, Vec2{size, size});
+    if (!raw) return nullptr;
+    renderPauseIcon(px, 0, 128);
+    pixelsEnd(px, raw);
+    shadow(raw, Color{0, 0, 0, 0.55f}, Vec2{0, -2});
+    return raw;
+}
 
 // ---------- building ----------
 static Obj* pillButton(Obj* parent, Vec2 anchor, Vec2 pos, Vec2 size, const char* label, bool primary,
@@ -336,10 +437,7 @@ void editorOpen() {
 
     Obj* root = overlayCanvas("PhiMeSectionEditor", 31000);
     g_root.set(root);
-    Obj* dim = image(root, "dim", SPR_SOLID, Color{0.08f, 0.07f, 0.06f, 0.42f}, Vec2{0.5f, 0.5f}, Vec2{0, 0},
-                     Vec2{100, 100}, 0, true);
-    stretch(rt(dim), -20);
-    g_dim.set(dim);
+    g_dim.clear();  // (1.5.42: no grey veil over the level any more)
 
     Obj* border = image(root, "sheetBorder", SPR_ROUND, rgb(C_LINE), Vec2{0.5f, 0}, Vec2{0, kMargin + kSheetH / 2},
                         Vec2{g_S + 4, kSheetH + 4}, 26, true);
@@ -354,15 +452,15 @@ void editorOpen() {
     image(sheet, "clawd", SPR_CLAWD, rgb(0xFFFFFF), Vec2{1, 1}, Vec2{-150, 34 + 2}, Vec2{120, 68});
 
     // header
-    text(sheet, T("选段练习", "Section practice"), 28, rgb(C_TEXT), MiddleLeft, true, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{40, -46},
+    text(sheet, T("选段练习", "Section practice"), 28, rgb(C_TEXT), MiddleLeft, true, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{40, -kRowHead},
          Vec2{300, 44});
-    Obj* ro = text(sheet, "", 21, rgb(C_MUTED), MiddleRight, false, Vec2{1, 1}, Vec2{1, 0.5f}, Vec2{-40, -46},
+    Obj* ro = text(sheet, "", 21, rgb(C_MUTED), MiddleRight, false, Vec2{1, 1}, Vec2{1, 0.5f}, Vec2{-40, -kRowHead},
                    Vec2{900, 36});
     g_readout.set(ro);
 
     // timeline
     Obj* tl = newUI("timeline", sheet);
-    place(tl, Vec2{0.5f, 1}, Vec2{0.5f, 0.5f}, Vec2{0, -140}, Vec2{g_TW, kTimelineH});
+    place(tl, Vec2{0.5f, 1}, Vec2{0.5f, 0.5f}, Vec2{0, -kRowTl}, Vec2{g_TW, kTimelineH});
     Obj* tlGroup = addCanvasGroup(gameObject(tl));  // fades on its own, not with the sheet
     setIgnoreParentGroups(tlGroup, true);
     g_timelineGroup.set(tlGroup);
@@ -388,26 +486,26 @@ void editorOpen() {
     }
 
     // speed
-    text(sheet, T("速度", "Speed"), 23, rgb(C_TEXT), MiddleLeft, false, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{40, -270},
+    text(sheet, T("速度", "Speed"), 23, rgb(C_TEXT), MiddleLeft, false, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{40, -kRowSp},
          Vec2{100, 40});
-    pillButton(sheet, Vec2{0, 1}, Vec2{180, -270}, Vec2{64, 52}, "-", false, onSpeedStep, nullptr);
+    pillButton(sheet, Vec2{0, 1}, Vec2{180, -kRowSp}, Vec2{64, 52}, "-", false, onSpeedStep, nullptr);
     Obj* sp = newUI("speed", sheet);
-    place(sp, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{230, -270}, Vec2{g_SW, 40});
+    place(sp, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{230, -kRowSp}, Vec2{g_SW, 40});
     image(sp, "rail", SPR_ROUND, rgb(C_TRACK_OFF), Vec2{0, 0.5f}, Vec2{g_SW / 2, 0}, Vec2{g_SW, 8}, 4, true);
     g_speedFill.set(image(sp, "fill", SPR_ROUND, rgb(C_CLAY), Vec2{0, 0.5f}, Vec2{0, 0}, Vec2{10, 8}, 4));
     Obj* knob = image(sp, "knob", SPR_CIRCLE, rgb(0xFFFFFF), Vec2{0, 0.5f}, Vec2{0, 0}, Vec2{36, 36});
     shadow(knob, Color{0, 0, 0, 0.18f}, Vec2{0, -1.5f});
     g_speedKnob.set(knob);
-    pillButton(sheet, Vec2{1, 1}, Vec2{-250, -270}, Vec2{64, 52}, "+", false, onSpeedStep, (void*)1);
-    g_speedText.set(text(sheet, "", 24, rgb(C_TEXT), MiddleRight, true, Vec2{1, 1}, Vec2{1, 0.5f}, Vec2{-40, -270},
+    pillButton(sheet, Vec2{1, 1}, Vec2{-250, -kRowSp}, Vec2{64, 52}, "+", false, onSpeedStep, (void*)1);
+    g_speedText.set(text(sheet, "", 24, rgb(C_TEXT), MiddleRight, true, Vec2{1, 1}, Vec2{1, 0.5f}, Vec2{-40, -kRowSp},
                          Vec2{150, 40}));
 
     // note flow: log scale with marked values, and the 抵消 mark (flow x speed = 1)
-    text(sheet, T("流速", "Flow"), 23, rgb(C_TEXT), MiddleLeft, false, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{40, -370},
+    text(sheet, T("流速", "Flow"), 23, rgb(C_TEXT), MiddleLeft, false, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{40, -kRowFl},
          Vec2{100, 40});
-    pillButton(sheet, Vec2{0, 1}, Vec2{180, -370}, Vec2{64, 52}, "-", false, onFlowStep, nullptr);
+    pillButton(sheet, Vec2{0, 1}, Vec2{180, -kRowFl}, Vec2{64, 52}, "-", false, onFlowStep, nullptr);
     Obj* fl = newUI("flow", sheet);
-    place(fl, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{230, -370}, Vec2{g_SW, 40});
+    place(fl, Vec2{0, 1}, Vec2{0, 0.5f}, Vec2{230, -kRowFl}, Vec2{g_SW, 40});
     image(fl, "rail", SPR_ROUND, rgb(C_TRACK_OFF), Vec2{0, 0.5f}, Vec2{g_SW / 2, 0}, Vec2{g_SW, 8}, 4, true);
     g_flowFill.set(image(fl, "fill", SPR_ROUND, rgb(C_CLAY), Vec2{0, 0.5f}, Vec2{0, 0}, Vec2{10, 8}, 4));
     static const float marks[] = {0.5f, 1, 2, 5, 10, 20};
@@ -428,15 +526,40 @@ void editorOpen() {
     Obj* fknob = image(fl, "knob", SPR_CIRCLE, rgb(0xFFFFFF), Vec2{0, 0.5f}, Vec2{0, 0}, Vec2{36, 36});
     shadow(fknob, Color{0, 0, 0, 0.18f}, Vec2{0, -1.5f});
     g_flowKnob.set(fknob);
-    pillButton(sheet, Vec2{1, 1}, Vec2{-250, -370}, Vec2{64, 52}, "+", false, onFlowStep, (void*)1);
-    g_flowText.set(text(sheet, "", 24, rgb(C_TEXT), MiddleRight, true, Vec2{1, 1}, Vec2{1, 0.5f}, Vec2{-40, -370},
+    pillButton(sheet, Vec2{1, 1}, Vec2{-250, -kRowFl}, Vec2{64, 52}, "+", false, onFlowStep, (void*)1);
+    g_flowText.set(text(sheet, "", 24, rgb(C_TEXT), MiddleRight, true, Vec2{1, 1}, Vec2{1, 0.5f}, Vec2{-40, -kRowFl},
                         Vec2{150, 40}));
 
     // switches + actions
-    switchRow(sheet, 40, -480, T("AB 循环", "A-B loop"), g_loopTrack, g_loopKnob, g_prac.loop, onLoop);
-    switchRow(sheet, 300, -480, T("变速不变调", "Keep pitch"), g_pitchTrack, g_pitchKnob, g_prac.keepPitch, onPitch);
-    pillButton(sheet, Vec2{1, 1}, Vec2{-150, -480}, Vec2{200, 60}, T("开始练习", "Start"), true, onStart, nullptr);
-    pillButton(sheet, Vec2{1, 1}, Vec2{-340, -480}, Vec2{150, 60}, T("取消", "Cancel"), false, onCancel, nullptr);
+    switchRow(sheet, 40, -kRowAct, T("AB 循环", "A-B loop"), g_loopTrack, g_loopKnob, g_prac.loop, onLoop);
+    switchRow(sheet, 300, -kRowAct, T("变速不变调", "Keep pitch"), g_pitchTrack, g_pitchKnob, g_prac.keepPitch, onPitch);
+    pillButton(sheet, Vec2{1, 1}, Vec2{-150, -kRowAct}, Vec2{200, 60}, T("开始练习", "Start"), true, onStart, nullptr);
+    pillButton(sheet, Vec2{1, 1}, Vec2{-340, -kRowAct}, Vec2{150, 60}, T("取消", "Cancel"), false, onCancel, nullptr);
+
+    // The 3 pause buttons (退出 <, 重开 ↻, 继续 ▷) where the game's own pause menu has them: the screen centre
+    // (1.5.42, for muscle memory; the sheet sits lower to leave room). Plain white icons with a soft shadow, no disc.
+    // On a short (phone) canvas they go just above the sheet instead. Wrapped in g_centerGroup so dragging A/B fades
+    // them with the sheet.
+    const float btnSz = 104.f, gap = 300.f, icon = 88.f;
+    float cy = 0;
+    if (cy - btnSz / 2 - 10 < sheetTop()) cy = sheetTop() + btnSz / 2 + 10;
+    Obj* center = newUI("PhiMePracticeCenter", root);
+    place(center, Vec2{0.5f, 0.5f}, Vec2{0.5f, 0.5f}, Vec2{0, cy}, Vec2{2 * gap + btnSz, btnSz});
+    g_centerGroup.set(addCanvasGroup(gameObject(center)));
+    static const NativeCallback cbs[3] = {onExit, onRestart, onResume};
+    static const char* const names[3] = {"exitBtn", "restartBtn", "resumeBtn"};
+    for (int i = 0; i < 3; i++) {
+        float bx = (i - 1) * gap;
+        Obj* hit = image(center, names[i], SPR_SOLID, Color{1, 1, 1, 0}, Vec2{0.5f, 0.5f}, Vec2{bx, 0},
+                         Vec2{btnSz, btnSz}, 0, true);
+        Obj* raw = rawImage(rt(hit), "icon", Vec2{0.5f, 0.5f}, Vec2{0, 0}, Vec2{icon, icon});
+        if (raw) {
+            renderPauseIcon(g_iconPx[i], i, 128);
+            pixelsEnd(g_iconPx[i], raw);
+            shadow(raw, Color{0, 0, 0, 0.55f}, Vec2{0, -2});
+        }
+        addTap(hit, Vec2{bx, cy}, Vec2{btnSz + 40, btnSz + 40}, cbs[i], nullptr);
+    }
 
     g_open = true;
     g_gesture = G_NONE;
@@ -448,6 +571,7 @@ void editorClose() {
     Obj* root = (Obj*)g_root.get();
     Obj* sg = (Obj*)g_sheetGroup.get();
     uiFadeAway(root, alive(sg) ? rt(sg) : nullptr);  // fades out (the sheet shrinking a little), then destroyed
+    g_centerGroup.clear();
     g_root.clear();
     g_open = false;
     g_gesture = G_NONE;

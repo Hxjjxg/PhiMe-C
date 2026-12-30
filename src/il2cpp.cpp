@@ -14,6 +14,11 @@ static void* libHandle() {
 #endif
 }
 
+void* optionalApi(const char* name) {  // (null if this build lacks it; nothing depends on it)
+    void* h = libHandle();
+    return h ? dlsym(h, name) : nullptr;
+}
+
 bool resolveApi() {
     void* h = libHandle();
     if (!h) return false;

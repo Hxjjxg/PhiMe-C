@@ -230,6 +230,11 @@ void stretch(Obj* rt, float inset) {
 }
 
 void setPos(Obj* rt, Vec2 pos) { callm<void>(U.anchoredPos, rt, pos); }
+void setAnchorPivot(Obj* rt, Vec2 anchor, Vec2 pivot) {  // (position and size left alone: an animation may own them)
+    callm<void>(U.anchorMin, rt, anchor);
+    callm<void>(U.anchorMax, rt, anchor);
+    callm<void>(U.pivot, rt, pivot);
+}
 void setScale(Obj* rt, float s) { callm<void>(U.localScale, rt, Vec3{s, s, 1}); }
 
 // ---------- procedural sprites ----------
@@ -1810,6 +1815,7 @@ static void frameDispatch(void*) {
     g_mainTick++;
     perfFrame();  // closes the last frame's numbers
     PerfScope ps(PF_CALLBACKS);
+    PerfAllocScope pa(PF_CALLBACKS);
     bool clean = g_frameCleanCheck && g_frameCleanCheck();
     for (int i = 0; i < g_frameCbCount; i++)
         if (g_frameCbs[i] != g_frameCleanup && (!clean || g_frameCbs[i] == g_frameAlways)) g_frameCbs[i](nullptr);
